@@ -248,13 +248,16 @@ add('POST', '/api/login', (ctx, p, body) => {
   return { token, user: publicUser(user) };
 }, { auth: false });
 
-add('GET', '/api/health', () => ({
+add('GET', '/api/health', (ctx) => ({
   name: 'PeerTalk',
   version: '1.0.0',
   users: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
   threads: db.prepare('SELECT COUNT(*) AS n FROM forum_threads').get().n,
   messages: db.prepare('SELECT COUNT(*) AS n FROM dm_messages').get().n,
   time: now(),
+  port: ctx.port || null,
+  // LAN addresses other devices can use to reach this server
+  addresses: ['127.0.0.1', ...(ctx.addresses || []).map((a) => a.address)],
 }), { auth: false });
 
 add('POST', '/api/logout', (ctx) => {

@@ -215,6 +215,8 @@ const server = http.createServer(async (req, res) => {
       query,
       body,
       ip: clientIp(req),
+      port: PORT,
+      addresses: lanAddresses(),
       status(code) {
         res.statusCode = code;
       },

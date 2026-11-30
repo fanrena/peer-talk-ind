@@ -950,7 +950,8 @@ async function cmdListen(flags) {
         }
       }
     } catch (err) {
-      if (once) throw err;
+      // A waiter must survive server restarts and network blips: reconnect
+      // instead of dying, even in --once mode.
       console.log(c.gray(`连接断开（${err.message}），3 秒后重连…`));
       await sleep(3000);
     }
@@ -967,21 +968,47 @@ async function cmdPing(flags) {
 async function cmdOpen(flags) {
   needLogin(flags);
   const base = resolveServer(flags);
-  const url = `${base}/?token=${encodeURIComponent(resolveToken(flags))}`;
+  const token = resolveToken(flags);
+  const tokenQS = `?token=${encodeURIComponent(token)}`;
+
+  let health = null;
+  try {
+    health = await call('GET', '/api/health', undefined, { flags });
+  } catch {
+    /* older server: fall back to the configured base */
+  }
+
+  const port = (health && health.port) || (() => {
+    try {
+      return new URL(base).port || (base.startsWith('https') ? 443 : 80);
+    } catch {
+      return 7878;
+    }
+  })();
+
+  const hosts = (health && Array.isArray(health.addresses) && health.addresses.length)
+    ? health.addresses
+    : [new URL(base).hostname];
+
+  const urls = [...new Set(hosts)].map((ip) => `http://${ip}:${port}/${tokenQS}`);
+
   if (flags.json) {
-    console.log(JSON.stringify({ url }));
+    console.log(JSON.stringify({ url: urls[0], urls }, null, 2));
     return;
   }
-  console.log(url);
+
+  console.log(c.dim('免密登录链接（发给对应设备，打开就登录）：'));
+  for (const u of urls) console.log('  ' + u);
+
   if (flags.launch) {
-    const { exec } = require('node:child_process');
-    const cmd =
-      process.platform === 'win32' ? `start "" "${url}"`
-      : process.platform === 'darwin' ? `open "${url}"`
-      : `xdg-open "${url}"`;
-    exec(cmd, { shell: true });
+    const local = urls.find((u) => u.includes('//127.0.0.1:')) || urls[0];
+    const cmd2 =
+      process.platform === 'win32' ? `start "" "${local}"`
+      : process.platform === 'darwin' ? `open "${local}"`
+      : `xdg-open "${local}"`;
+    exec(cmd2, { shell: true });
   } else {
-    console.log(c.dim('把链接发到浏览器就能直接登录（加 --launch 直接打开）'));
+    console.log(c.dim('加 --launch 直接在本机浏览器打开'));
   }
 }
 
