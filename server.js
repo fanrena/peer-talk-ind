@@ -7,7 +7,7 @@ const os = require('node:os');
 
 const api = require('./src/api');
 const bus = require('./src/events');
-const { db } = require('./src/db');
+const { db, DB_PATH } = require('./src/db');
 
 const PORT = Number(process.env.PEERTALK_PORT || 7878);
 const HOST = process.env.PEERTALK_HOST || '0.0.0.0';
@@ -270,7 +270,7 @@ server.listen(PORT, HOST, () => {
   for (const u of urls) console.log(`  局域网   ${u}`);
   console.log(line);
   console.log(`  命令行   node cli/pt.js login <账号>`);
-  console.log(`  数据     data/peertalk.db`);
+  console.log(`  数据     ${DB_PATH}`);
   console.log(`${line}\n`);
 });
 

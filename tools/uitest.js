@@ -395,6 +395,11 @@ async function main() {
     await sleep(900);
     await check('chat pane opened', 'Boolean(document.querySelector(".chat-head"))');
     await check('messages rendered', 'document.querySelectorAll(".msg").length > 0');
+    await check('no horizontal overflow', 'document.documentElement.scrollWidth <= window.innerWidth + 1');
+    await check(
+      'bubbles stay inside the message column',
+      '[...document.querySelectorAll(".bubble")].every(b => { const box = b.closest(".messages").getBoundingClientRect(); const r = b.getBoundingClientRect(); return r.right <= box.right + 1 && r.left >= box.left - 1; })'
+    );
     await shot('ui-chat');
 
     /* send a message through the UI */

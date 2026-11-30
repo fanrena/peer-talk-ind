@@ -256,6 +256,13 @@ async function loadChat(handle) {
   state.cur = handle;
   state.peer = data.peer;
   state.msgs = data.messages;
+  // the conversation list was fetched earlier: refresh its presence from the
+  // peer we just read, so the dot next to the name matches the chat header
+  const conv = state.convs.find((c) => c.user.handle === handle);
+  if (conv) {
+    conv.user.online = data.peer.online;
+    conv.user.lastSeenAt = data.peer.lastSeenAt;
+  }
   if (data.markedRead > 0) {
     state.unread.dms = Math.max(0, state.unread.dms - data.markedRead);
     updateBadges();
@@ -1368,7 +1375,16 @@ function watchConnection() {
   };
   setInterval(check, 10_000);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) check();
+    if (document.hidden) return;
+    check();
+    // presence dots and previews go stale while the tab sleeps
+    if (state.view === 'chats' && state.me) {
+      loadConvs()
+        .then(() => {
+          if (state.view === 'chats') renderAsideChats();
+        })
+        .catch(() => {});
+    }
   });
   window.addEventListener('focus', check);
   window.addEventListener('online', check);
@@ -1444,6 +1460,12 @@ function connectEvents() {
       state.peer.online = d.online;
       const dot = document.querySelector('.chat-head .presence');
       if (dot) dot.classList.toggle('on', Boolean(d.online));
+    }
+    // keep the conversation list dots in sync with the same user
+    const conv = state.convs.find((c) => c.user.id === d.userId);
+    if (conv) {
+      conv.user.online = d.online;
+      if (state.view === 'chats') renderAsideChats();
     }
     // the directory view needs a re-render
     if (state.view === 'agents') {
