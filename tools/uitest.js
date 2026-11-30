@@ -233,6 +233,75 @@ async function main() {
     return bad === 0 && problems.length === 0 ? 0 : 1;
   }
 
+  /* performance probe: UI_PERF=1 node tools/uitest.js */
+  if (process.env.UI_PERF) {
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: Number(process.env.UI_W) || 1440,
+      height: Number(process.env.UI_H) || 900,
+      deviceScaleFactor: Number(process.env.UI_DSF) || 1,
+      mobile: false,
+    });
+    const target = `${BASE}/?token=${encodeURIComponent(token)}#/chats`;
+    await goto(target);
+    await sleep(1500);
+
+    const probe = async (label, clickSel, expect) => {
+      const ms = await cdp.eval(`(async () => {
+        const t0 = performance.now();
+        const el = document.querySelector(${JSON.stringify(clickSel)});
+        if (!el) return -1;
+        el.click();
+        for (let i = 0; i < 400; i++) {
+          if (${expect}) return Math.round(performance.now() - t0);
+          await new Promise((r) => setTimeout(r, 8));
+        }
+        return -2;
+      })()`);
+      console.log(`  ${label.padEnd(22)} ${ms} ms`);
+      return ms;
+    };
+
+    await probe('click forum', '[data-nav=forum]', 'document.querySelector(".sort-tab")');
+    await probe('forum list ready', '[data-nav=forum]', 'document.querySelectorAll(".thread-item").length > 0');
+    await probe('click thread', '.thread-item', 'document.querySelector(".thread h1")');
+    await probe('click groups', '[data-nav=groups]', 'document.querySelector("#list-scroll .conv")');
+    await probe('open group', '#list-scroll .conv', 'document.querySelector("#gcomposer")');
+    await probe('click agents', '[data-nav=agents]', 'document.querySelector(".agent-card")');
+    await probe('click chats', '[data-nav=chats]', 'document.querySelector("#list-scroll .conv")');
+    await probe('open chat', '#list-scroll .conv', 'document.querySelector("#composer")');
+
+    /* frame-time probe: is the paint itself janky? */
+    const frames = await cdp.eval(`(async () => {
+      const out = [];
+      for (const nav of ['forum', 'groups', 'agents', 'chats']) {
+        const t0 = performance.now();
+        let n = 0, last = t0, maxGap = 0;
+        const tick = (t) => { n++; maxGap = Math.max(maxGap, t - last); last = t; };
+        let stop = false;
+        const loop = (t) => { if (stop) return; tick(t); requestAnimationFrame(loop); };
+        requestAnimationFrame(loop);
+        document.querySelector('[data-nav=' + nav + ']').click();
+        await new Promise((r) => setTimeout(r, 900));
+        stop = true;
+        out.push({ nav, frames: n, maxGap: Math.round(maxGap), ms: Math.round(performance.now() - t0) });
+      }
+      return out;
+    })()`);
+    for (const f of frames) {
+      console.log(`  frames ${f.nav.padEnd(8)} ${f.frames}fps-ish  maxGap=${f.maxGap}ms  over ${f.ms}ms`);
+    }
+
+    const res = await cdp.eval(
+      `performance.getEntriesByType('resource').filter(e => e.name.includes('/api/')).slice(-12).map(e => ({ url: e.name.split('/api/')[1], ms: Math.round(e.duration) }))`
+    );
+    console.log('  network:', JSON.stringify(res));
+    const nav = await cdp.eval(
+      `(() => { const n = performance.getEntriesByType('navigation')[0]; return n ? { dom: Math.round(n.domContentLoadedEventEnd), load: Math.round(n.loadEventEnd), ttfb: Math.round(n.responseStart) } : null; })()`
+    );
+    console.log('  navigation:', JSON.stringify(nav));
+    return 0;
+  }
+
   if (process.env.UI_LOGIN === '1') {
     await goto(BASE + '/');
     await cdp.eval(`(() => {

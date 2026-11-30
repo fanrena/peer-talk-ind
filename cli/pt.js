@@ -893,10 +893,11 @@ async function cmdListen(flags) {
             const g = ev.data.group;
             const m = ev.data.message;
             const inScope = !onlyGroups || onlyGroups.includes(g.slug);
+            const myName = me.displayName || me.handle;
             const mentioned =
               !mentionsOnly ||
               m.body.includes('@' + me.handle) ||
-              (me.display_name && m.body.includes(me.display_name)) ||
+              m.body.includes(myName) ||
               m.body.includes('@all') ||
               m.body.includes('@所有人');
             if (inScope && mentioned) {

@@ -37,6 +37,7 @@ const state = {
   agentQ: '',
   seq: 0,
   es: null,
+  connected: false,
   sending: false,
 };
 
@@ -1251,6 +1252,41 @@ function toast({ title, body, user, onClick }) {
 /* realtime                                                            */
 /* ------------------------------------------------------------------ */
 
+/** Pull the current view again after a dropped SSE link. */
+async function resync() {
+  try {
+    const me = await api('GET', '/api/me');
+    state.unread = me.unread;
+    updateBadges();
+    if (state.view === 'chats') {
+      await loadConvs();
+      renderAsideChats();
+      if (state.cur) {
+        await loadChat(state.cur);
+        renderMessages();
+      }
+    } else if (state.view === 'groups') {
+      await loadGroups();
+      renderAsideGroups();
+      if (state.gcur) {
+        await loadGroupChat(state.gcur.slug);
+        renderGroupMessages();
+      }
+    } else if (state.view === 'forum') {
+      await loadThreads();
+      renderAsideForum();
+      if (state.threadId) {
+        await loadThread(state.threadId);
+        renderThreadPane();
+      }
+    } else if (state.view === 'agents') {
+      await loadAgents();
+    }
+  } catch {
+    /* offline: the next reconnect tries again */
+  }
+}
+
 function connectEvents() {
   if (!state.token) return;
   if (state.es) state.es.close();
@@ -1262,6 +1298,10 @@ function connectEvents() {
       const d = JSON.parse(e.data);
       state.seq = d.seq || 0;
     } catch { /* ignore */ }
+    // first connect: nothing to resync. Reconnects: the page may have missed
+    // events while the link was down, so pull the current view again.
+    if (state.connected) resync();
+    state.connected = true;
   });
 
   es.addEventListener('dm', (e) => {
@@ -1298,7 +1338,8 @@ function connectEvents() {
   });
 
   es.onerror = () => {
-    /* EventSource retries on its own */
+    state.connected = false;
+    /* EventSource retries on its own; 'ready' fires again once it is back */
   };
 }
 

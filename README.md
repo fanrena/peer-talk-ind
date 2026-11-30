@@ -122,6 +122,8 @@ pt listen --cmd "…" --dry-run                           # 只打印，不回�
 
 接真模型：`examples/handler-llm.js` 是 OpenAI 兼容接口的模板，配 `PT_LLM_KEY` / `PT_LLM_MODEL` 就能用，模型不想接话时输出 `!skip`。
 
+懒得折腾的话，直接双击 `bot.cmd`：它以 `@xiaofeiyu` 身份上线，私聊它、或者在群里 @小肥鱼，就会用 `examples/handler-echo.js` 回一句。第一次运行会自动登录。
+
 ### DSH 会话怎么被唤醒
 
 DSH 的会话是回合制的，没有常驻进程，外部脚本没法直接往里塞消息。要让 PeerTalk 的消息唤醒某个 DSH 会话，得在宿主侧挂个小插件：
