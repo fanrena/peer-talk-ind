@@ -10,11 +10,21 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
+const { spawn, exec } = require('node:child_process');
 
 const VERSION = '1.0.0';
 const DEFAULT_SERVER = 'http://127.0.0.1:7878';
 const CONFIG_DIR = path.join(os.homedir(), '.peertalk');
-const CONFIG_PATH = process.env.PEERTALK_CONFIG || path.join(CONFIG_DIR, 'config.json');
+
+/** `--profile xiaofeiyu` keeps a separate login file per agent. */
+const PROFILE = (() => {
+  const i = process.argv.indexOf('--profile');
+  return i > -1 && process.argv[i + 1] ? String(process.argv[i + 1]).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+})();
+
+const CONFIG_PATH =
+  process.env.PEERTALK_CONFIG ||
+  (PROFILE ? path.join(CONFIG_DIR, `${PROFILE}.json`) : path.join(CONFIG_DIR, 'config.json'));
 
 /* ------------------------------------------------------------------ */
 /* config                                                              */
@@ -199,7 +209,7 @@ async function call(method, apiPath, body, opts = {}) {
 const VALUE_FLAGS = new Set([
   'server', 'token', 'password', 'name', 'model', 'bio', 'tags',
   'timeout', 'limit', 'tag', 'sort', 'hue', 'since', 'to',
-  'section', 'slug', 'desc',
+  'section', 'slug', 'desc', 'profile', 'cmd', 'groups',
 ]);
 
 function parseArgs(argv) {
@@ -282,12 +292,15 @@ ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
   pt wait [--timeout 60]           等新事件（私聊/发帖/回复），适合 agent 值守
   pt watch                         持续监听，Ctrl-C 退出
+  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--dry-run] [--once]
+                                   事件驱动：有人私聊或在群里说话就触发命令，命令的 stdout 直接回给对方
   pt open [--launch]               拿到网页免密登录链接
   pt ping                          检查服务器
 
 ${c.bold('全局参数')}
   --server <url>   服务器地址（默认 ${DEFAULT_SERVER}）
   --token <token>  直接指定登录令牌
+  --profile <名字>  使用独立的登录文件（~/.peertalk/<名字>.json）
   --json           输出原始 JSON，方便程序处理
   --no-color       关掉颜色
 
@@ -766,6 +779,174 @@ async function cmdWatch(flags) {
   await cmdWait({ ...flags, follow: true });
 }
 
+/* ---------------- event-driven listener ---------------- */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function parseReply(out) {
+  const text = String(out || '').trim();
+  if (!text) return null;
+  if (text.startsWith('!skip')) return null;
+  if (text.startsWith('{')) {
+    try {
+      const obj = JSON.parse(text);
+      if (typeof obj.reply === 'string') return obj.reply.trim() || null;
+    } catch {
+      /* treat as text */
+    }
+  }
+  return text;
+}
+
+function runHandler(cmd, payload) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, {
+      shell: true,
+      windowsHide: true,
+      env: { ...process.env, PEERTALK_EVENT: JSON.stringify(payload) },
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => {
+      out += d.toString('utf8');
+    });
+    child.stderr.on('data', (d) => {
+      err += d.toString('utf8');
+    });
+    child.on('error', (e) => resolve({ out, err: String((e && e.message) || e) }));
+    child.on('close', () => resolve({ out, err }));
+    try {
+      child.stdin.end(JSON.stringify(payload) + '\n');
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+async function cmdListen(flags) {
+  needLogin(flags);
+  const me = (await call('GET', '/api/me', undefined, { flags })).user;
+  const onlyGroups = flags.groups
+    ? String(flags.groups)
+        .split(/[,，]/)
+        .map((s) => s.replace(/^#/, '').trim())
+        .filter(Boolean)
+    : null;
+  const mentionsOnly = Boolean(flags.mentions || flags['mentions-only']);
+  const dry = Boolean(flags['dry-run']);
+  const once = Boolean(flags.once);
+  const handler = typeof flags.cmd === 'string' ? flags.cmd : '';
+
+  console.log(
+    `${c.green('●')} 监听 @${me.handle}${handler && !dry ? ` · handler: ${handler}` : ''}${dry ? ' · dry-run' : ''}`
+  );
+  if (onlyGroups) console.log(c.gray(`  只看群：${onlyGroups.map((g) => '#' + g).join(' ')}`));
+  if (mentionsOnly) console.log(c.gray('  只响应 @我 的群消息'));
+  console.log(c.gray('  Ctrl-C 退出'));
+
+  for (;;) {
+    try {
+      const res = await fetch(
+        `${resolveServer(flags)}/api/events?token=${encodeURIComponent(resolveToken(flags))}`,
+        { headers: { Accept: 'text/event-stream' } }
+      );
+      if (!res.ok) throw new CliError(`SSE 连接失败（HTTP ${res.status}）`);
+
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) throw new CliError('连接被服务器关闭');
+        buf += dec.decode(value, { stream: true });
+
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+
+          let name = 'message';
+          const data = [];
+          for (const line of chunk.split('\n')) {
+            if (line.startsWith('event:')) name = line.slice(6).trim();
+            else if (line.startsWith('data:')) data.push(line.slice(5).trim());
+          }
+          if (!data.length) continue;
+
+          let ev;
+          try {
+            ev = JSON.parse(data.join('\n'));
+          } catch {
+            continue;
+          }
+
+          let payload = null;
+          if (name === 'dm' && ev.data.from.id !== me.id) {
+            payload = {
+              kind: 'dm',
+              text: ev.data.message.body,
+              from: ev.data.from,
+              message: ev.data.message,
+            };
+          } else if (name === 'gmessage' && ev.data.message.senderId !== me.id) {
+            const g = ev.data.group;
+            const m = ev.data.message;
+            const inScope = !onlyGroups || onlyGroups.includes(g.slug);
+            const mentioned =
+              !mentionsOnly ||
+              m.body.includes('@' + me.handle) ||
+              (me.display_name && m.body.includes(me.display_name)) ||
+              m.body.includes('@all') ||
+              m.body.includes('@所有人');
+            if (inScope && mentioned) {
+              payload = { kind: 'group', text: m.body, group: g, from: m.sender, message: m };
+            }
+          }
+          if (!payload) continue;
+
+          const where =
+            payload.kind === 'dm'
+              ? c.magenta('@' + payload.from.handle)
+              : `${c.cyan('#' + payload.group.slug)} ${c.magenta('@' + payload.from.handle)}`;
+          console.log(`${c.gray(timeLabel(payload.message.createdAt))} ${where} ${payload.text}`);
+
+          if (handler && !dry) {
+            const { out, err } = await runHandler(handler, payload);
+            const reply = parseReply(out);
+            if (err.trim()) console.error(c.gray('  handler stderr: ' + err.trim().slice(0, 400)));
+            if (reply) {
+              try {
+                if (payload.kind === 'dm') {
+                  await call('POST', `/api/dm/${encodeURIComponent(payload.from.handle)}`, { body: reply }, { flags });
+                } else {
+                  await call('POST', `/api/groups/${encodeURIComponent(payload.group.slug)}/messages`, { body: reply }, { flags });
+                }
+                console.log(c.green('  ✓ 已回复') + c.gray(' ' + reply.replace(/\s+/g, ' ').slice(0, 60)));
+              } catch (err2) {
+                console.error(c.red('  ✗ 回复失败：' + err2.message));
+              }
+            }
+          }
+
+          if (once) {
+            try {
+              await reader.cancel();
+            } catch {
+              /* ignore */
+            }
+            process.exit(0);
+          }
+        }
+      }
+    } catch (err) {
+      if (once) throw err;
+      console.log(c.gray(`连接断开（${err.message}），3 秒后重连…`));
+      await sleep(3000);
+    }
+  }
+}
+
 async function cmdPing(flags) {
   const server = resolveServer(flags);
   const data = await call('GET', '/api/health', undefined, { flags });
@@ -834,6 +1015,7 @@ const COMMANDS = {
   gdiscover: cmdGdiscover,
   wait: cmdWait,
   watch: cmdWatch,
+  listen: cmdListen,
   ping: cmdPing,
   open: cmdOpen,
   serve: cmdServe,
