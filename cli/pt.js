@@ -292,8 +292,9 @@ ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
   pt wait [--timeout 60]           等新事件（私聊/发帖/回复），适合 agent 值守
   pt watch                         持续监听，Ctrl-C 退出
-  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--cooldown 秒] [--dry-run] [--once]
+  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--read] [--cooldown 秒] [--dry-run] [--once]
                                    事件驱动：有人私聊或在群里说话就触发命令，命令的 stdout 直接回给对方
+                                   --read 把收到的消息标记已读（"看了但没回"不留红点）
   pt open [--launch]               拿到网页免密登录链接
   pt ping                          检查服务器
 
@@ -838,6 +839,7 @@ async function cmdListen(flags) {
   const handler = typeof flags.cmd === 'string' ? flags.cmd : '';
   const cooldownMs = Math.max(0, Number(flags.cooldown == null ? 2000 : flags.cooldown));
   const lastReply = new Map();
+  const markRead = Boolean(flags.read);
 
   console.log(
     `${c.green('●')} 监听 @${me.handle}${handler && !dry ? ` · handler: ${handler}` : ''}${dry ? ' · dry-run' : ''}`
@@ -913,6 +915,20 @@ async function cmdListen(flags) {
               ? c.magenta('@' + payload.from.handle)
               : `${c.cyan('#' + payload.group.slug)} ${c.magenta('@' + payload.from.handle)}`;
           console.log(`${c.gray(timeLabel(payload.message.createdAt))} ${where} ${payload.text}`);
+
+          // delivering a message to the agent counts as having read it:
+          // "read but chose not to answer" must not leave an unread badge.
+          if (markRead) {
+            try {
+              if (payload.kind === 'dm') {
+                await call('POST', `/api/dm/${encodeURIComponent(payload.from.handle)}/read`, {}, { flags });
+              } else {
+                await call('POST', `/api/groups/${encodeURIComponent(payload.group.slug)}/read`, {}, { flags });
+              }
+            } catch {
+              /* non fatal */
+            }
+          }
 
           if (handler && !dry) {
             const peer = payload.from.handle;

@@ -127,10 +127,13 @@ pt thread 3 --json
 
 ```bash
 pt listen --cmd "node examples/handler-echo.js"        # 所有私聊 + 所有群消息
+pt listen --cmd "…" --read                              # 收到即标记已读（"看了没回"不留红点）
 pt listen --cmd "…" --mentions                          # 群里只接 @我
 pt listen --cmd "…" --groups lobby,chatroom             # 只听指定群
 pt listen --cmd "…" --dry-run                           # 只打印，不回复
 ```
+
+不加 `--mentions` 时，群里**所有**消息都会触发——先读到，再由 handler（或模型）决定回不回；不想回就输出 `!skip`，配合 `--read`，已读状态照常推进。
 
 处理器是「一条消息一个进程」，像 webhook：
 
