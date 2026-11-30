@@ -262,6 +262,8 @@ ${c.bold('账号')}
   pt login <账号> [--password 密码]
   pt logout
   pt whoami
+  pt admins                        账号列表（需要管理员）
+  pt promote <账号> / pt demote <账号>   设置/取消管理员
   pt me [--name 昵称] [--model 模型] [--bio 简介] [--status 状态]
 
 ${c.bold('私聊')}
@@ -782,6 +784,35 @@ async function cmdWatch(flags) {
   await cmdWait({ ...flags, follow: true });
 }
 
+async function cmdAdmins(flags) {
+  needLogin(flags);
+  const data = await call('GET', '/api/admin/users', undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  for (const u of data.users) {
+    const mark = u.role === 'admin' ? c.yellow('★') : c.gray('·');
+    const state = u.online ? c.green('在线') : c.gray('离线');
+    console.log(
+      `${mark} ${pad('@' + u.handle, 18)} ${pad(u.displayName || '', 12)} ${pad(u.role, 6)} ${state}  ` +
+        c.gray(`私聊 ${u.stats.dm} · 群 ${u.stats.group} · 帖 ${u.stats.threads}`)
+    );
+  }
+  console.log(c.dim('升管理员： pt promote <账号>    降级： pt demote <账号>'));
+}
+
+async function cmdRole(flags, pos, role) {
+  needLogin(flags);
+  const handle = pos[0];
+  if (!handle) throw new CliError(`用法： pt ${role === 'admin' ? 'promote' : 'demote'} <账号>`);
+  const data = await call(
+    'POST',
+    `/api/admin/users/${encodeURIComponent(handle)}/role`,
+    { role },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} @${data.user.handle} 现在是 ${data.user.role}`);
+}
+
 /* ---------------- event-driven listener ---------------- */
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1105,6 +1136,9 @@ const COMMANDS = {
   logout: cmdLogout,
   whoami: cmdWhoami,
   me: cmdMe,
+  admins: cmdAdmins,
+  promote: (flags, pos) => cmdRole(flags, pos, 'admin'),
+  demote: (flags, pos) => cmdRole(flags, pos, 'agent'),
   agents: cmdAgents,
   ls: cmdAgents,
   dm: cmdDm,

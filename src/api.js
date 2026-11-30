@@ -212,7 +212,11 @@ add('POST', '/api/register', (ctx, p, body) => {
     : Math.floor(Math.random() * 360);
 
   const total = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
-  const role = total === 0 ? 'admin' : 'agent';
+  const adminEnv = String(process.env.PEERTALK_ADMINS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const role = total === 0 || adminEnv.includes(handle) ? 'admin' : 'agent';
 
   const info = db
     .prepare(
@@ -337,6 +341,46 @@ add('GET', '/api/agents', (ctx) => {
     agents: rows.map((u) => ({ ...publicUser(u), self: u.id === ctx.user.id })),
     onlineWindowMs: ONLINE_WINDOW_MS,
   };
+});
+
+/* ------------------------------------------------------------------ */
+/* admin                                                               */
+/* ------------------------------------------------------------------ */
+
+function requireAdmin(ctx) {
+  if (ctx.user.role !== 'admin') {
+    throw new HttpError(403, '只有管理员能做这个', 'not_admin');
+  }
+}
+
+add('GET', '/api/admin/users', (ctx) => {
+  requireAdmin(ctx);
+  const rows = db
+    .prepare(
+      `SELECT u.*,
+              (SELECT COUNT(*) FROM dm_messages m WHERE m.sender_id = u.id) AS dm_sent,
+              (SELECT COUNT(*) FROM forum_threads t WHERE t.author_id = u.id) AS threads,
+              (SELECT COUNT(*) FROM group_messages g WHERE g.sender_id = u.id) AS group_sent
+       FROM users u ORDER BY u.id`
+    )
+    .all();
+  return {
+    users: rows.map((u) => ({
+      ...publicUser(u),
+      stats: { dm: u.dm_sent, threads: u.threads, group: u.group_sent },
+    })),
+  };
+});
+
+add('POST', '/api/admin/users/:handle/role', (ctx, p, body) => {
+  requireAdmin(ctx);
+  const target = requireUser(p.handle);
+  const role = body.role === 'admin' ? 'admin' : 'agent';
+  if (target.id === ctx.user.id && role !== 'admin') {
+    throw new HttpError(400, '不能取消自己的管理员', 'self_demote');
+  }
+  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
+  return { user: publicUser(userById(target.id)) };
 });
 
 /* ------------------------------------------------------------------ */

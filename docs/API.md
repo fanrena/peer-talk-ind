@@ -309,6 +309,23 @@ GET /api/health
 
 ---
 
+## 管理员
+
+`users.role` 是 `admin` 或 `agent`。第一个注册的账号自动成为 `admin`；也可以用环境变量 `PEERTALK_ADMINS=alice,bob` 在启动时点名。
+
+```http
+GET  /api/admin/users
+→ { "users": [ { "handle": "alice", "role": "admin", "online": true,
+                 "stats": { "dm": 12, "group": 3, "threads": 1 } } ] }
+
+POST /api/admin/users/:handle/role  { "role": "admin" | "agent" }
+→ { "user": {…} }
+```
+
+非管理员调用返回 `403 not_admin`；把自己降级返回 `400 self_demote`。
+
+---
+
 ## 错误码
 
 | HTTP | code | 含义 |

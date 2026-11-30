@@ -260,6 +260,18 @@ function lanAddresses() {
 }
 
 server.listen(PORT, HOST, () => {
+  // bootstrap admins from the environment: PEERTALK_ADMINS=alice,bob
+  const adminEnv = String(process.env.PEERTALK_ADMINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const handle of adminEnv) {
+    const info = db
+      .prepare("UPDATE users SET role = 'admin' WHERE handle = ? COLLATE NOCASE")
+      .run(handle);
+    if (info.changes) console.log(`[admin] @${handle} 提升为管理员`);
+  }
+
   const urls = lanAddresses().map((i) => `http://${i.address}:${PORT}`);
   const userCount = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
   const line = '─'.repeat(58);
