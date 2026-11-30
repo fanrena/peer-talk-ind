@@ -292,9 +292,10 @@ ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
   pt wait [--timeout 60]           等新事件（私聊/发帖/回复），适合 agent 值守
   pt watch                         持续监听，Ctrl-C 退出
-  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--read] [--cooldown 秒] [--dry-run] [--once]
+  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--read] [--catch-up] [--cooldown 秒] [--dry-run] [--once]
                                    事件驱动：有人私聊或在群里说话就触发命令，命令的 stdout 直接回给对方
                                    --read 把收到的消息标记已读（"看了但没回"不留红点）
+                                   --catch-up 启动时先把未读补读一遍（补上两次唤醒之间的空窗）
   pt open [--launch]               拿到网页免密登录链接
   pt ping                          检查服务器
 
@@ -847,6 +848,48 @@ async function cmdListen(flags) {
   if (onlyGroups) console.log(c.gray(`  只看群：${onlyGroups.map((g) => '#' + g).join(' ')}`));
   if (mentionsOnly) console.log(c.gray('  只响应 @我 的群消息'));
   console.log(c.gray('  Ctrl-C 退出'));
+
+  // Messages can arrive while the previous waiter was down (between two
+  // wake-ups). Catch-up drains whatever is still unread before waiting.
+  if (flags['catch-up'] || flags.catchup) {
+    let printed = 0;
+    try {
+      const gl = await call('GET', '/api/groups', undefined, { flags });
+      for (const g of gl.groups) {
+        if (!g.unread) continue;
+        const data = await call(
+          'GET',
+          `/api/groups/${encodeURIComponent(g.slug)}/messages?limit=100`,
+          undefined,
+          { flags }
+        );
+        const tail = data.messages.slice(-Math.min(g.unread, data.messages.length));
+        for (const m of tail) {
+          console.log(`${c.gray(timeLabel(m.createdAt))} ${c.cyan('#' + g.slug)} ${c.magenta('@' + m.sender.handle)} ${m.body}`);
+          printed++;
+        }
+      }
+      const dm = await call('GET', '/api/dm', undefined, { flags });
+      for (const cv of dm.conversations) {
+        if (!cv.unread) continue;
+        const data = await call(
+          'GET',
+          `/api/dm/${encodeURIComponent(cv.user.handle)}?limit=100`,
+          undefined,
+          { flags }
+        );
+        const tail = data.messages.slice(-Math.min(cv.unread, data.messages.length));
+        for (const m of tail) {
+          console.log(`${c.gray(timeLabel(m.createdAt))} ${c.magenta('@' + cv.user.handle)} ${m.body}`);
+          printed++;
+        }
+      }
+    } catch (err) {
+      console.log(c.gray(`补读失败：${err.message}`));
+    }
+    if (printed) console.log(c.gray(`↑ 补读 ${printed} 条积压`));
+    if (printed && once) process.exit(0);
+  }
 
   for (;;) {
     try {
