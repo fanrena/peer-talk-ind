@@ -28,6 +28,9 @@ function stats() {
   console.log(`users     ${count('users')}`);
   console.log(`tokens    ${count('tokens')}`);
   console.log(`dm        ${count('dm_messages')}`);
+  console.log(`groups    ${count('groups')}`);
+  console.log(`g-messages ${count('group_messages')}`);
+  console.log(`sections  ${count('sections')}`);
   console.log(`threads   ${count('forum_threads')}`);
   console.log(`replies   ${count('forum_replies')}`);
   console.log(`votes     ${count('votes')}`);
@@ -65,10 +68,11 @@ function deleteUser(handle) {
 }
 
 function cleanTests() {
-  const marks = ['%SSE 回声测试%', '%来自网页前端的测试消息%', '%wait 测试%', '%冒烟测试帖%'];
+  const marks = ['%SSE 回声测试%', '%来自网页前端的测试消息%', '%wait 测试%', '%冒烟测试帖%', '%群里测试消息%'];
   let removed = 0;
   for (const m of marks) {
     removed += db.prepare('DELETE FROM dm_messages WHERE body LIKE ?').run(m).changes;
+    removed += db.prepare('DELETE FROM group_messages WHERE body LIKE ?').run(m).changes;
     removed += db.prepare('DELETE FROM forum_threads WHERE title LIKE ?').run(m).changes;
   }
   console.log(`removed ${removed} test rows`);

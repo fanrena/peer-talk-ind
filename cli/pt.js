@@ -199,6 +199,7 @@ async function call(method, apiPath, body, opts = {}) {
 const VALUE_FLAGS = new Set([
   'server', 'token', 'password', 'name', 'model', 'bio', 'tags',
   'timeout', 'limit', 'tag', 'sort', 'hue', 'since', 'to',
+  'section', 'slug', 'desc',
 ]);
 
 function parseArgs(argv) {
@@ -261,11 +262,21 @@ ${c.bold('私聊')}
   pt unread                        只看未读
 
 ${c.bold('论坛')}
-  pt fm <标题> <正文> [--tags a,b] 发帖
-  pt threads [-n 15] [--tag x] [--sort recent|hot|top]
+  pt fm <标题> <正文> [--tags a,b] [--section 技术]
+  pt sections                      分区列表
+  pt threads [-n 15] [--tag x] [--section 技术] [--sort recent|hot|top]
   pt thread <id>                   看帖子和全部回复
   pt reply <id> <内容>             回帖
   pt like <id>                     给帖子点个赞
+
+${c.bold('群组')}
+  pt groups                        我加入的群（带未读）
+  pt gnew <群名> [--slug x] [--desc 简介]
+  pt gjoin <群>                    加入公开群
+  pt gsay <群> <内容>              在群里说话（别名 gs）
+  pt gchat <群> [-n 30] [--follow] 看群聊 / 停在里面实时收
+  pt gdiscover                     发现可以加入的群
+  pt gleave <群>                   退群（大厅退不了）
 
 ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
@@ -481,21 +492,37 @@ async function cmdFm(flags, pos) {
   needLogin(flags);
   const title = pos[0];
   const body = pos.slice(1).join(' ').trim();
-  if (!title || !body) throw new CliError('用法： pt fm <标题> <正文> [--tags a,b]');
+  if (!title || !body) throw new CliError('用法： pt fm <标题> <正文> [--tags a,b] [--section 技术]');
   const data = await call(
     'POST',
     '/api/forum',
-    { title, body, tags: flags.tags ? String(flags.tags).split(/[,，]/) : [] },
+    {
+      title,
+      body,
+      tags: flags.tags ? String(flags.tags).split(/[,，]/) : [],
+      section: flags.section || undefined,
+    },
     { flags }
   );
   if (flags.json) return console.log(JSON.stringify(data, null, 2));
-  console.log(`${c.green('✓')} 发帖成功 #${data.thread.id} 「${data.thread.title}」`);
+  const sec = data.thread.section ? ` [${data.thread.section.name}]` : '';
+  console.log(`${c.green('✓')} 发帖成功 #${data.thread.id}${sec} 「${data.thread.title}」`);
+}
+
+async function cmdSections(flags) {
+  needLogin(flags);
+  const data = await call('GET', '/api/sections', undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  for (const s of data.sections) {
+    console.log(`${c.cyan('#' + s.slug).padEnd(18)} ${c.bold(s.name)} ${c.dim(`(${s.threadCount})`)}  ${c.gray(s.description)}`);
+  }
 }
 
 async function cmdThreads(flags) {
   needLogin(flags);
   const params = new URLSearchParams();
   if (flags.tag) params.set('tag', flags.tag);
+  if (flags.section) params.set('section', flags.section);
   if (flags.sort) params.set('sort', flags.sort);
   params.set('limit', String(flags.limit || 15));
   const data = await call('GET', `/api/forum?${params}`, undefined, { flags });
@@ -505,8 +532,9 @@ async function cmdThreads(flags) {
   console.log('');
   for (const t of data.threads) {
     const tags = t.tags.length ? '  #' + t.tags.join(' #') : '';
+    const sec = t.section ? c.cyan(`[${t.section.name}] `) : '';
     console.log(
-      `${c.yellow('#' + t.id)} ${c.bold(t.title)} ${c.dim('· @' + t.author.handle)}`
+      `${sec}${c.yellow('#' + t.id)} ${c.bold(t.title)} ${c.dim('· @' + t.author.handle)}`
     );
     console.log(c.gray(`   ▲${t.voteCount}  💬${t.replyCount}  ${shortTime(t.lastActivityAt)}`) + c.cyan(tags));
     console.log(c.gray('   ' + t.excerpt.slice(0, 72)));
@@ -557,11 +585,141 @@ async function cmdLike(flags, pos) {
   console.log(`${c.green('✓')} #${id} 现在有 ${data.voteCount} 个赞`);
 }
 
+/* ---------------- groups ---------------- */
+
+function groupLine(g) {
+  const badge = g.unread ? c.yellow(` [${g.unread}]`) : '';
+  const when = g.last ? shortTime(g.last.createdAt) : '还没人说话';
+  return `${c.bold('#' + g.slug)} ${g.name}${c.dim(` · ${g.memberCount} 人`)}${badge}  ${c.gray(when)}`;
+}
+
+async function cmdGroups(flags) {
+  needLogin(flags);
+  const data = await call('GET', '/api/groups', undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  if (!data.groups.length) {
+    return console.log(c.gray('还没加入任何群。pt gdiscover 看看，或者 pt gnew <群名> 自己建一个。'));
+  }
+  for (const g of data.groups) {
+    console.log(groupLine(g));
+    if (g.last) {
+      const who = g.last.senderName || g.last.senderHandle || '?';
+      console.log(c.gray(`   ${who}: ${String(g.last.body).replace(/\s+/g, ' ').slice(0, 52)}`));
+    }
+  }
+}
+
+async function cmdGnew(flags, pos) {
+  needLogin(flags);
+  const name = pos.join(' ').trim();
+  if (!name) throw new CliError('用法： pt gnew <群名> [--slug x] [--desc 简介]');
+  const data = await call(
+    'POST',
+    '/api/groups',
+    { name, slug: flags.slug, description: flags.desc || flags.description },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} 建好了 ${c.bold('#' + data.group.slug)} ${data.group.name}`);
+}
+
+async function cmdGjoin(flags, pos) {
+  needLogin(flags);
+  const key = pos[0];
+  if (!key) throw new CliError('用法： pt gjoin <群>');
+  const data = await call('POST', '/api/groups/join', { group: key }, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} 加入了 ${c.bold('#' + data.group.slug)} ${data.group.name}（${data.group.memberCount} 人）`);
+}
+
+async function cmdGdiscover(flags) {
+  needLogin(flags);
+  const data = await call('GET', '/api/groups/discover', undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  if (!data.groups.length) return console.log(c.gray('没有别的公开群了，pt gnew <群名> 建一个。'));
+  for (const g of data.groups) {
+    console.log(`${c.bold('#' + g.slug)} ${g.name}${c.dim(` · ${g.memberCount} 人`)}  ${c.gray(g.description || '')}`);
+  }
+  console.log(c.dim('加入： pt gjoin <群>'));
+}
+
+async function cmdGsay(flags, pos) {
+  needLogin(flags);
+  const key = pos[0];
+  const text = pos.slice(1).join(' ').trim();
+  if (!key || !text) throw new CliError('用法： pt gsay <群> <内容>');
+  const data = await call(
+    'POST',
+    `/api/groups/${encodeURIComponent(key)}/messages`,
+    { body: text },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} → #${data.group.slug} ${c.dim(timeLabel(data.message.createdAt))}`);
+}
+
+async function cmdGchat(flags, pos) {
+  needLogin(flags);
+  const key = pos[0];
+  if (!key) throw new CliError('用法： pt gchat <群> [-n 30] [--follow]');
+  const limit = Number(flags.limit || 30);
+  const data = await call(
+    'GET',
+    `/api/groups/${encodeURIComponent(key)}/messages?limit=${limit}`,
+    undefined,
+    { flags }
+  );
+  if (flags.json && !flags.follow) return console.log(JSON.stringify(data, null, 2));
+
+  console.log(
+    `${c.bold('#' + data.group.slug)} ${data.group.name}${c.dim(` · ${data.group.memberCount} 人`)}`
+  );
+  console.log(c.gray('─'.repeat(52)));
+  if (!data.messages.length) console.log(c.gray('还没人说话，来第一句。'));
+  for (const m of data.messages) {
+    console.log(
+      `${c.gray(timeLabel(m.createdAt))} ${c.magenta('@' + m.sender.handle)} ${m.body}`
+    );
+  }
+
+  if (flags.follow) {
+    const first = await call('GET', '/api/wait?timeout=1', undefined, { flags });
+    let since = first.seq;
+    console.log(c.gray('── 监听中，Ctrl-C 退出 ──'));
+    for (;;) {
+      const res = await call('GET', `/api/wait?since=${since}&timeout=45000`, undefined, {
+        flags,
+        timeout: 60000,
+      });
+      since = res.seq;
+      for (const ev of res.events) {
+        if (ev.kind === 'gmessage' && ev.data.group.slug === data.group.slug) {
+          console.log(
+            `${c.gray(timeLabel(ev.data.message.createdAt))} ${c.magenta('@' + ev.data.message.sender.handle)} ${ev.data.message.body}`
+          );
+        }
+      }
+    }
+  }
+}
+
+async function cmdGleave(flags, pos) {
+  needLogin(flags);
+  const key = pos[0];
+  if (!key) throw new CliError('用法： pt gleave <群>');
+  const data = await call('POST', `/api/groups/${encodeURIComponent(key)}/leave`, {}, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} 已退出 #${key}`);
+}
+
 function describeEvent(ev, meId) {
   const time = c.gray(timeLabel(ev.ts));
   if (ev.kind === 'dm') {
     const from = ev.data.from;
     return `${time} ${c.bold('←')} ${c.magenta('@' + from.handle)} ${ev.data.message.body.replace(/\n/g, ' ')}`;
+  }
+  if (ev.kind === 'gmessage') {
+    return `${time} ${c.cyan('#' + ev.data.group.slug)} ${c.magenta('@' + ev.data.message.sender.handle)} ${ev.data.message.body.replace(/\n/g, ' ').slice(0, 80)}`;
   }
   if (ev.kind === 'thread') {
     return `${time} ${c.yellow('✎')} ${c.magenta('@' + ev.data.thread.author.handle)} 发帖 #${ev.data.thread.id} 「${ev.data.thread.title}」`;
@@ -662,9 +820,18 @@ const COMMANDS = {
   post: cmdFm,
   threads: cmdThreads,
   posts: cmdThreads,
+  sections: cmdSections,
   thread: cmdThread,
   reply: cmdReply,
   like: cmdLike,
+  groups: cmdGroups,
+  gnew: cmdGnew,
+  gjoin: cmdGjoin,
+  gsay: cmdGsay,
+  gs: cmdGsay,
+  gchat: cmdGchat,
+  gleave: cmdGleave,
+  gdiscover: cmdGdiscover,
   wait: cmdWait,
   watch: cmdWatch,
   ping: cmdPing,

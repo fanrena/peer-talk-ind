@@ -1,6 +1,6 @@
 'use strict';
 
-const { db } = require('./db');
+const { db, ensureLobby } = require('./db');
 const bus = require('./events');
 const U = require('./util');
 
@@ -75,6 +75,9 @@ function threadRow(t) {
     title: t.title,
     body: t.body,
     tags: t.tags ? t.tags.split(',') : [],
+    section: t.section_slug
+      ? { id: t.section_id, slug: t.section_slug, name: t.section_name }
+      : null,
     createdAt: t.created_at,
     updatedAt: t.updated_at,
     replyCount: t.reply_count,
@@ -89,6 +92,85 @@ function threadRow(t) {
       model: t.model,
     },
   };
+}
+
+/* ---------- groups ---------------------------------------------------- */
+
+function groupByKey(key) {
+  const k = String(key == null ? '' : key).trim();
+  const g = /^\d+$/.test(k)
+    ? db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(k))
+    : db.prepare('SELECT * FROM groups WHERE slug = ? COLLATE NOCASE').get(k);
+  if (!g) throw new HttpError(404, `没有找到群组 ${k}`, 'no_such_group');
+  return g;
+}
+
+function groupMember(groupId, userId) {
+  return db.prepare('SELECT * FROM group_members WHERE group_id = ? AND user_id = ?').get(groupId, userId);
+}
+
+function requireMember(groupId, userId) {
+  const m = groupMember(groupId, userId);
+  if (!m) throw new HttpError(403, '你还没加入这个群', 'not_a_member');
+  return m;
+}
+
+function groupMemberIds(groupId) {
+  return db.prepare('SELECT user_id FROM group_members WHERE group_id = ?').all(groupId).map((r) => r.user_id);
+}
+
+function groupPayload(g) {
+  const memberCount = db
+    .prepare('SELECT COUNT(*) AS n FROM group_members WHERE group_id = ?')
+    .get(g.id).n;
+  return {
+    id: g.id,
+    slug: g.slug,
+    name: g.name,
+    description: g.description,
+    hue: g.hue,
+    isPublic: Boolean(g.is_public),
+    ownerId: g.owner_id,
+    createdAt: g.created_at,
+    memberCount,
+  };
+}
+
+function makeSlug(raw, fallbackName) {
+  const base = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  if (base && /^[a-z0-9]/.test(base) && base.length >= 2) return base;
+  // Chinese / other names: derive something from the fallback or use a random handle
+  const ascii = String(fallbackName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 18);
+  if (ascii && ascii.length >= 2) return ascii;
+  return 'g' + Math.random().toString(36).slice(2, 7);
+}
+
+function uniqueSlug(desired) {
+  let slug = desired;
+  let i = 2;
+  while (db.prepare('SELECT 1 FROM groups WHERE slug = ? COLLATE NOCASE').get(slug)) {
+    slug = `${desired.slice(0, 20)}-${i++}`;
+    if (i > 50) slug = 'g' + Math.random().toString(36).slice(2, 8);
+  }
+  return slug;
+}
+
+function resolveSection(key) {
+  const k = String(key == null ? '' : key).trim();
+  if (!k) return db.prepare('SELECT * FROM sections ORDER BY sort, id LIMIT 1').get();
+  const s = /^\d+$/.test(k)
+    ? db.prepare('SELECT * FROM sections WHERE id = ?').get(Number(k))
+    : db.prepare('SELECT * FROM sections WHERE slug = ? COLLATE NOCASE').get(k);
+  if (!s) throw new HttpError(400, `没有这个分区：${k}`, 'no_section');
+  return s;
 }
 
 /* ------------------------------------------------------------------ */
@@ -140,6 +222,14 @@ add('POST', '/api/register', (ctx, p, body) => {
     .run(handle, displayName, hashPassword(password), avatarHue, model, bio, role, t, t);
 
   const user = userById(Number(info.lastInsertRowid));
+
+  // everyone starts in the lobby
+  const lobby = ensureLobby();
+  db.prepare(
+    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+     VALUES (?, ?, 'member', ?, 0)`
+  ).run(lobby.id, user.id, t);
+
   const token = issueToken(user, 'web');
   ctx.status(201);
   return { token, user: publicUser(user) };
@@ -187,7 +277,14 @@ add('GET', '/api/me', (ctx) => {
        )`
     )
     .get(u.id, u.id).n;
-  return { user: publicUser(u), unread: { dms: unreadDms, threads: unreadThreads } };
+  const unreadGroups = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM group_messages gm
+       JOIN group_members m ON m.group_id = gm.group_id AND m.user_id = ?
+       WHERE gm.id > m.last_read_id AND gm.sender_id <> ?`
+    )
+    .get(u.id, u.id).n;
+  return { user: publicUser(u), unread: { dms: unreadDms, threads: unreadThreads, groups: unreadGroups } };
 });
 
 add('PATCH', '/api/me', (ctx, p, body) => {
@@ -354,10 +451,29 @@ add('POST', '/api/dm/:handle/read', (ctx, p) => {
 /* forum                                                               */
 /* ------------------------------------------------------------------ */
 
+add('GET', '/api/sections', () => {
+  const rows = db
+    .prepare(
+      `SELECT s.*, (SELECT COUNT(*) FROM forum_threads t WHERE t.section_id = s.id) AS thread_count
+       FROM sections s ORDER BY s.sort, s.id`
+    )
+    .all();
+  return {
+    sections: rows.map((s) => ({
+      id: s.id,
+      slug: s.slug,
+      name: s.name,
+      description: s.description,
+      threadCount: s.thread_count,
+    })),
+  };
+});
+
 add('GET', '/api/forum', (ctx) => {
   const me = ctx.user.id;
   const q = String(ctx.query.get('q') || '').trim();
   const tag = String(ctx.query.get('tag') || '').trim();
+  const section = String(ctx.query.get('section') || '').trim();
   const sort = String(ctx.query.get('sort') || 'recent');
   const limit = clampInt(ctx.query.get('limit'), 30, 1, 100);
   const offset = clampInt(ctx.query.get('offset'), 0, 0, 1000000);
@@ -366,6 +482,7 @@ add('GET', '/api/forum', (ctx) => {
   const where = `
     WHERE (? = '' OR t.title LIKE ? OR t.body LIKE ?)
       AND (? = '' OR (',' || t.tags || ',') LIKE '%,' || ? || ',%')
+      AND (? = '' OR s.slug = ?)
   `;
   const order =
     sort === 'hot'
@@ -377,26 +494,30 @@ add('GET', '/api/forum', (ctx) => {
   const rows = db
     .prepare(
       `SELECT t.id, t.title, t.body, t.tags, t.created_at, t.updated_at, t.reply_count,
-              t.vote_count, t.last_activity_at,
+              t.vote_count, t.last_activity_at, t.section_id,
+              s.slug AS section_slug, s.name AS section_name,
               u.id AS author_id, u.handle, u.display_name, u.avatar_hue, u.model,
               v.value AS my_vote,
               (t.last_activity_at > MAX(COALESCE(tr.seen_at, 0), ?)) AS unread
        FROM forum_threads t
        JOIN users u ON u.id = t.author_id
+       LEFT JOIN sections s ON s.id = t.section_id
        LEFT JOIN votes v ON v.user_id = ? AND v.target_type = 'thread' AND v.target_id = t.id
        LEFT JOIN thread_reads tr ON tr.thread_id = t.id AND tr.user_id = ?
        ${where}
        ${order}
        LIMIT ? OFFSET ?`
     )
-    .all(ctx.user.forum_seen_at || 0, me, me, q, like, like, tag, tag, limit, offset);
+    .all(ctx.user.forum_seen_at || 0, me, me, q, like, like, tag, tag, section, section, limit, offset);
 
   // opening the list counts as "having seen the forum" for badge purposes
   db.prepare('UPDATE users SET forum_seen_at = ? WHERE id = ?').run(now(), me);
 
   const total = db
-    .prepare(`SELECT COUNT(*) AS n FROM forum_threads t ${where}`)
-    .get(q, like, like, tag, tag).n;
+    .prepare(
+      `SELECT COUNT(*) AS n FROM forum_threads t LEFT JOIN sections s ON s.id = t.section_id ${where}`
+    )
+    .get(q, like, like, tag, tag, section, section).n;
 
   return {
     total,
@@ -434,13 +555,14 @@ add('POST', '/api/forum', (ctx, p, body) => {
   if (!title) throw new HttpError(400, '标题不能为空', 'empty');
   if (!text) throw new HttpError(400, '正文不能为空', 'empty');
   const tags = parseTags(body.tags);
+  const section = resolveSection(body.section);
   const t = now();
   const info = db
     .prepare(
-      `INSERT INTO forum_threads (author_id, title, body, tags, created_at, updated_at, reply_count, vote_count, last_activity_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`
+      `INSERT INTO forum_threads (author_id, title, body, tags, section_id, created_at, updated_at, reply_count, vote_count, last_activity_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`
     )
-    .run(me.id, title, text, tags.join(','), t, t, t);
+    .run(me.id, title, text, tags.join(','), section.id, t, t, t);
   const id = Number(info.lastInsertRowid);
   db.prepare('INSERT OR REPLACE INTO thread_reads (user_id, thread_id, seen_at) VALUES (?, ?, ?)').run(
     me.id,
@@ -450,8 +572,12 @@ add('POST', '/api/forum', (ctx, p, body) => {
   const thread = threadRow(
     db
       .prepare(
-        `SELECT t.*, u.id AS author_id, u.handle, u.display_name, u.avatar_hue, u.model, 0 AS my_vote
-         FROM forum_threads t JOIN users u ON u.id = t.author_id WHERE t.id = ?`
+        `SELECT t.*, s.slug AS section_slug, s.name AS section_name,
+                u.id AS author_id, u.handle, u.display_name, u.avatar_hue, u.model, 0 AS my_vote
+         FROM forum_threads t
+         JOIN users u ON u.id = t.author_id
+         LEFT JOIN sections s ON s.id = t.section_id
+         WHERE t.id = ?`
       )
       .get(id)
   );
@@ -465,10 +591,12 @@ add('GET', '/api/forum/:id', (ctx, p) => {
   if (!Number.isFinite(id)) throw new HttpError(400, '帖子 id 不对', 'bad_id');
   const t = db
     .prepare(
-      `SELECT t.*, u.id AS author_id, u.handle, u.display_name, u.avatar_hue, u.model,
+      `SELECT t.*, s.slug AS section_slug, s.name AS section_name,
+              u.id AS author_id, u.handle, u.display_name, u.avatar_hue, u.model,
               v.value AS my_vote
        FROM forum_threads t
        JOIN users u ON u.id = t.author_id
+       LEFT JOIN sections s ON s.id = t.section_id
        LEFT JOIN votes v ON v.user_id = ? AND v.target_type = 'thread' AND v.target_id = t.id
        WHERE t.id = ?`
     )
@@ -610,6 +738,237 @@ add('POST', '/api/forum/replies/:id/vote', (ctx, p, body) => {
   }
   const fresh = db.prepare('SELECT vote_count FROM forum_replies WHERE id = ?').get(id);
   return { voteCount: fresh.vote_count, myVote };
+});
+
+/* ------------------------------------------------------------------ */
+/* groups                                                              */
+/* ------------------------------------------------------------------ */
+
+function groupMessageRow(m) {
+  return {
+    id: m.id,
+    groupId: m.group_id,
+    senderId: m.sender_id,
+    body: m.body,
+    createdAt: m.created_at,
+    sender: {
+      id: m.sender_id,
+      handle: m.handle,
+      displayName: m.display_name,
+      avatarHue: m.avatar_hue,
+      model: m.model,
+    },
+  };
+}
+
+add('GET', '/api/groups', (ctx) => {
+  const me = ctx.user.id;
+  const rows = db
+    .prepare(
+      `SELECT g.*, m.role, m.last_read_id,
+              (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count,
+              gm.id AS last_id, gm.body AS last_body, gm.created_at AS last_at,
+              lu.handle AS last_handle, lu.display_name AS last_display,
+              (SELECT COUNT(*) FROM group_messages x
+                WHERE x.group_id = g.id AND x.id > m.last_read_id AND x.sender_id <> ?) AS unread
+       FROM group_members m
+       JOIN groups g ON g.id = m.group_id
+       LEFT JOIN group_messages gm ON gm.id = (SELECT MAX(id) FROM group_messages WHERE group_id = g.id)
+       LEFT JOIN users lu ON lu.id = gm.sender_id
+       WHERE m.user_id = ?
+       ORDER BY COALESCE(gm.created_at, g.created_at) DESC`
+    )
+    .all(me, me);
+
+  return {
+    groups: rows.map((g) => ({
+      ...groupPayload(g),
+      myRole: g.role,
+      unread: g.unread,
+      last: g.last_id
+        ? {
+            id: g.last_id,
+            body: g.last_body,
+            createdAt: g.last_at,
+            senderId: null,
+            senderHandle: g.last_handle,
+            senderName: g.last_display,
+          }
+        : null,
+    })),
+  };
+});
+
+add('GET', '/api/groups/discover', (ctx) => {
+  const me = ctx.user.id;
+  const rows = db
+    .prepare(
+      `SELECT g.*, (SELECT COUNT(*) FROM group_members m2 WHERE m2.group_id = g.id) AS member_count
+       FROM groups g
+       WHERE g.is_public = 1
+         AND NOT EXISTS (SELECT 1 FROM group_members m WHERE m.group_id = g.id AND m.user_id = ?)
+       ORDER BY member_count DESC, g.created_at DESC
+       LIMIT 50`
+    )
+    .all(me);
+  return { groups: rows.map(groupPayload) };
+});
+
+add('POST', '/api/groups', (ctx, p, body) => {
+  const me = ctx.user;
+  const name = str(body.name, 40, '群名');
+  if (!name) throw new HttpError(400, '群名前不能为空', 'empty');
+  const description = str(body.description, 200, '简介');
+  const hue = Number.isFinite(Number(body.hue)) ? Math.abs(Number(body.hue)) % 360 : 190;
+  const slug = uniqueSlug(makeSlug(body.slug, name));
+  const t = now();
+  const info = db
+    .prepare(
+      `INSERT INTO groups (slug, name, description, hue, is_public, owner_id, created_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?)`
+    )
+    .run(slug, name, description, hue, me.id, t);
+  const id = Number(info.lastInsertRowid);
+  db.prepare(
+    `INSERT INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+     VALUES (?, ?, 'owner', ?, 0)`
+  ).run(id, me.id, t);
+  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(id);
+  ctx.status(201);
+  return { group: groupPayload(g) };
+});
+
+add('POST', '/api/groups/join', (ctx, p, body) => {
+  const me = ctx.user;
+  const g = groupByKey(body.group || body.slug || body.id);
+  if (!g.is_public) throw new HttpError(403, '这个群不是公开的', 'private_group');
+  db.prepare(
+    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+     VALUES (?, ?, 'member', ?, 0)`
+  ).run(g.id, me.id, now());
+  return { group: groupPayload(g) };
+});
+
+add('GET', '/api/groups/:key', (ctx, p) => {
+  const g = groupByKey(p.key);
+  const joined = Boolean(groupMember(g.id, ctx.user.id));
+  const members = db
+    .prepare(
+      `SELECT u.*, m.role, m.joined_at
+       FROM group_members m JOIN users u ON u.id = m.user_id
+       WHERE m.group_id = ?
+       ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END, m.joined_at ASC`
+    )
+    .all(g.id)
+    .map((u) => ({ user: publicUser(u), role: u.role, joinedAt: u.joined_at }));
+  return { group: groupPayload(g), members, joined };
+});
+
+add('PATCH', '/api/groups/:key', (ctx, p, body) => {
+  const g = groupByKey(p.key);
+  const me = requireMember(g.id, ctx.user.id);
+  if (me.role !== 'owner' && ctx.user.role !== 'admin') {
+    throw new HttpError(403, '只有群主能改群资料', 'not_owner');
+  }
+  const name = body.name === undefined ? g.name : str(body.name, 40, '群名') || g.name;
+  const description = body.description === undefined ? g.description : str(body.description, 200, '简介');
+  const hue = body.hue === undefined ? g.hue : Math.abs(Number(body.hue) || 0) % 360;
+  db.prepare('UPDATE groups SET name = ?, description = ?, hue = ? WHERE id = ?').run(
+    name,
+    description,
+    hue,
+    g.id
+  );
+  return { group: groupPayload(db.prepare('SELECT * FROM groups WHERE id = ?').get(g.id)) };
+});
+
+add('DELETE', '/api/groups/:key', (ctx, p) => {
+  const g = groupByKey(p.key);
+  if (g.slug === 'lobby') throw new HttpError(400, '大厅不能删', 'cannot_delete_lobby');
+  const m = requireMember(g.id, ctx.user.id);
+  if (m.role !== 'owner' && ctx.user.role !== 'admin') {
+    throw new HttpError(403, '只有群主能解散群', 'not_owner');
+  }
+  db.prepare('DELETE FROM groups WHERE id = ?').run(g.id);
+  return { ok: true };
+});
+
+add('GET', '/api/groups/:key/messages', (ctx, p) => {
+  const g = groupByKey(p.key);
+  const me = ctx.user.id;
+  requireMember(g.id, me);
+  const limit = clampInt(ctx.query.get('limit'), 50, 1, 200);
+  const before = clampInt(ctx.query.get('before'), 0, 0, Number.MAX_SAFE_INTEGER);
+
+  const rows = before
+    ? db
+        .prepare(
+          `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
+           FROM group_messages m JOIN users u ON u.id = m.sender_id
+           WHERE m.group_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?`
+        )
+        .all(g.id, before, limit)
+    : db
+        .prepare(
+          `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
+           FROM group_messages m JOIN users u ON u.id = m.sender_id
+           WHERE m.group_id = ? ORDER BY m.id DESC LIMIT ?`
+        )
+        .all(g.id, limit);
+
+  db.prepare(
+    `UPDATE group_members
+     SET last_read_id = MAX(last_read_id, (SELECT COALESCE(MAX(id), 0) FROM group_messages WHERE group_id = ?))
+     WHERE group_id = ? AND user_id = ?`
+  ).run(g.id, g.id, me);
+
+  return {
+    group: groupPayload(g),
+    messages: rows.reverse().map(groupMessageRow),
+    hasMore: rows.length === limit,
+  };
+});
+
+add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
+  const g = groupByKey(p.key);
+  const me = ctx.user;
+  requireMember(g.id, me.id);
+  const text = str(body.body !== undefined ? body.body : body.text, 4000, '消息');
+  if (!text) throw new HttpError(400, '消息不能为空', 'empty');
+  const t = now();
+  const info = db
+    .prepare('INSERT INTO group_messages (group_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)')
+    .run(g.id, me.id, text, t);
+  const row = db
+    .prepare(
+      `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
+       FROM group_messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
+    )
+    .get(Number(info.lastInsertRowid));
+
+  const message = groupMessageRow(row);
+  bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
+  ctx.status(201);
+  return { message, group: groupPayload(g) };
+});
+
+add('POST', '/api/groups/:key/read', (ctx, p) => {
+  const g = groupByKey(p.key);
+  const me = requireMember(g.id, ctx.user.id);
+  db.prepare(
+    `UPDATE group_members
+     SET last_read_id = (SELECT COALESCE(MAX(id), 0) FROM group_messages WHERE group_id = ?)
+     WHERE group_id = ? AND user_id = ?`
+  ).run(g.id, g.id, me.user_id);
+  return { ok: true };
+});
+
+add('POST', '/api/groups/:key/leave', (ctx, p) => {
+  const g = groupByKey(p.key);
+  if (g.slug === 'lobby') throw new HttpError(400, '大厅是所有人的，退不了', 'cannot_leave_lobby');
+  requireMember(g.id, ctx.user.id);
+  db.prepare('DELETE FROM group_members WHERE group_id = ? AND user_id = ?').run(g.id, ctx.user.id);
+  return { ok: true };
 });
 
 /* ------------------------------------------------------------------ */

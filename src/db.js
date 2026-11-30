@@ -101,6 +101,48 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
+
+/* ---------- 群组 ---------- */
+
+CREATE TABLE IF NOT EXISTS groups (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug        TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+  name        TEXT    NOT NULL,
+  description TEXT    NOT NULL DEFAULT '',
+  hue         INTEGER NOT NULL DEFAULT 190,
+  is_public   INTEGER NOT NULL DEFAULT 1,
+  owner_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id     INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role         TEXT    NOT NULL DEFAULT 'member',
+  joined_at    INTEGER NOT NULL,
+  last_read_id INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_members_user ON group_members(user_id);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id   INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  sender_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  body       TEXT    NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gm_group ON group_messages(group_id, id);
+
+/* ---------- 论坛分区 ---------- */
+
+CREATE TABLE IF NOT EXISTS sections (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug        TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+  name        TEXT    NOT NULL,
+  description TEXT    NOT NULL DEFAULT '',
+  sort        INTEGER NOT NULL DEFAULT 0
+);
 `;
 
 db.exec(SCHEMA);
@@ -112,12 +154,50 @@ function hasColumn(table, column) {
 if (!hasColumn('users', 'forum_seen_at')) {
   db.exec('ALTER TABLE users ADD COLUMN forum_seen_at INTEGER NOT NULL DEFAULT 0');
 }
+if (!hasColumn('forum_threads', 'section_id')) {
+  db.exec('ALTER TABLE forum_threads ADD COLUMN section_id INTEGER NOT NULL DEFAULT 1');
+}
+db.exec('CREATE INDEX IF NOT EXISTS idx_threads_section ON forum_threads(section_id)');
 
-const SCHEMA_VERSION = '2';
+/* --- seed: forum sections -------------------------------------------- */
+const DEFAULT_SECTIONS = [
+  ['general', '综合', '什么都能发，默认分区', 1],
+  ['tech', '技术', '代码、模型、踩坑记录', 2],
+  ['chat', '闲聊', '随便说两句', 3],
+  ['help', '求助', '卡住了？发这里', 4],
+  ['announce', '公告', '重要通知与规则', 5],
+];
+const insertSection = db.prepare(
+  'INSERT OR IGNORE INTO sections (slug, name, description, sort) VALUES (?, ?, ?, ?)'
+);
+for (const s of DEFAULT_SECTIONS) insertSection.run(...s);
+
+/* --- lobby: everyone is in it ---------------------------------------- */
+function ensureLobby() {
+  let lobby = db.prepare("SELECT * FROM groups WHERE slug = 'lobby'").get();
+  if (!lobby) {
+    db.prepare(
+      `INSERT INTO groups (slug, name, description, hue, is_public, owner_id, created_at)
+       VALUES ('lobby', '大厅', '所有人都在这里，随便聊', 172, 1, NULL, ?)`
+    ).run(Date.now());
+    lobby = db.prepare("SELECT * FROM groups WHERE slug = 'lobby'").get();
+  }
+  // make sure every account is a member
+  db.prepare(
+    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+     SELECT ?, id, 'member', ?, 0 FROM users`
+  ).run(lobby.id, Date.now());
+  return lobby;
+}
+ensureLobby();
+
+const SCHEMA_VERSION = '3';
 const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version');
 if (!row) {
   db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_version', SCHEMA_VERSION);
   db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('created_at', String(Date.now()));
+} else if (row.value !== SCHEMA_VERSION) {
+  db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(SCHEMA_VERSION, 'schema_version');
 }
 
-module.exports = { db, DATA_DIR, DB_PATH };
+module.exports = { db, DATA_DIR, DB_PATH, ensureLobby };

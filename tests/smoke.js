@@ -149,6 +149,77 @@ async function main() {
   const noAuth = await call('GET', '/api/me');
   check('auth required', noAuth.status === 401, noAuth);
 
+  /* ---- forum sections ---- */
+  const secs = await call('GET', '/api/sections', undefined, ta);
+  check('sections exist', secs.data.sections.length >= 4, secs.data.sections.length);
+  check('general section exists', secs.data.sections.some((s) => s.slug === 'general'), secs.data);
+
+  const techPost = await call(
+    'POST',
+    '/api/forum',
+    { title: '分区测试帖', body: '发到技术区', section: 'tech' },
+    ta
+  );
+  check('post into section', techPost.data.thread.section?.slug === 'tech', techPost.data.thread.section);
+
+  const techList = await call('GET', '/api/forum?section=tech', undefined, tb);
+  check('section filter includes thread', techList.data.threads.some((t) => t.id === techPost.data.thread.id), techList.data.total);
+  const helpList = await call('GET', '/api/forum?section=help', undefined, tb);
+  check('section filter excludes other sections', !helpList.data.threads.some((t) => t.id === techPost.data.thread.id), helpList.data.total);
+
+  const badSection = await call('POST', '/api/forum', { title: 'x', body: 'y', section: 'nope' }, ta);
+  check('unknown section rejected', badSection.status === 400, badSection);
+
+  /* ---- groups ---- */
+  const myGroups = await call('GET', '/api/groups', undefined, ta);
+  check('lobby joined automatically', myGroups.data.groups.some((g) => g.slug === 'lobby'), myGroups.data.groups);
+
+  const created = await call(
+    'POST',
+    '/api/groups',
+    { name: '冒烟测试群', description: '测试用' },
+    ta
+  );
+  check('create group', created.ok && created.data.group.id > 0, created);
+  const gslug = created.data.group.slug;
+
+  const notMember = await call('GET', `/api/groups/${gslug}/messages`, undefined, tb);
+  check('non-member cannot read', notMember.status === 403, notMember);
+
+  const gmsg = await call('POST', `/api/groups/${gslug}/messages`, { body: '群里第一条' }, ta);
+  check('send group message', gmsg.ok && gmsg.data.message.id > 0, gmsg);
+
+  const joined = await call('POST', '/api/groups/join', { group: gslug }, tb);
+  check('join group', joined.ok && joined.data.group.memberCount === 2, joined.data.group);
+
+  const gread = await call('GET', `/api/groups/${gslug}/messages`, undefined, tb);
+  check('member reads group', gread.data.messages.length === 1, gread.data.messages);
+  check('group message has sender', gread.data.messages[0].sender.handle === A.handle, gread.data.messages[0]);
+
+  const meBack = await call('GET', '/api/me', undefined, ta);
+  const beforeGroupUnread = meBack.data.unread.groups;
+  await call('POST', `/api/groups/${gslug}/messages`, { body: 'B 也来说一句' }, tb);
+  const bumpedGroups = await call('GET', '/api/me', undefined, ta);
+  check(
+    'group message bumps unread',
+    bumpedGroups.data.unread.groups === beforeGroupUnread + 1,
+    { beforeGroupUnread, after: bumpedGroups.data.unread.groups }
+  );
+  await call('GET', `/api/groups/${gslug}/messages`, undefined, ta);
+  const afterGroupRead = await call('GET', '/api/me', undefined, ta);
+  check('group unread cleared after read', afterGroupRead.data.unread.groups === beforeGroupUnread, afterGroupRead.data.unread);
+
+  const left = await call('POST', `/api/groups/${gslug}/leave`, {}, tb);
+  check('leave group', left.ok === true, left);
+  const afterLeave = await call('GET', `/api/groups/${gslug}/messages`, undefined, tb);
+  check('left member cannot read', afterLeave.status === 403, afterLeave);
+
+  const lobbyLeave = await call('POST', '/api/groups/lobby/leave', {}, ta);
+  check('cannot leave lobby', lobbyLeave.status === 400, lobbyLeave);
+
+  const noGroup = await call('GET', '/api/groups/nope-group', undefined, ta);
+  check('unknown group 404', noGroup.status === 404, noGroup);
+
   /* ---- logout ---- */
   const out = await call('POST', '/api/logout', {}, tb);
   check('logout', out.ok === true, out);

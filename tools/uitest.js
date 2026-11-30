@@ -204,8 +204,10 @@ async function main() {
     const target = token
       ? `${BASE}/?token=${encodeURIComponent(token)}#${process.env.UI_PATH}`
       : `${BASE}/#${process.env.UI_PATH}`;
+    console.log(`  open  ${target}`);
     await goto(target);
     await sleep(1500);
+    console.log('  hash  ' + (await cdp.eval('location.hash')));
     await check('page has content', 'document.body.innerText.trim().length > 10');
     await shot(process.env.UI_SHOT || 'ui-page');
     if (process.env.UI_MEASURE === '1') {
@@ -345,6 +347,40 @@ async function main() {
     await sleep(800);
     const voteAfter = await cdp.eval('document.querySelector("#vote-count")?.textContent');
     check('vote button responds', `String(${voteAfter}) !== String(${voteBefore})`);
+
+    /* forum sections */
+    check('section chips rendered', 'document.querySelectorAll(".chip.sec").length >= 4');
+    await cdp.eval('document.querySelectorAll(".chip.sec")[1].click()');
+    await sleep(900);
+    check(
+      'section filter becomes active',
+      'document.querySelector(".chip.sec.active")?.dataset.slug !== ""'
+    );
+    await shot('ui-forum-section');
+    await cdp.eval('document.querySelectorAll(".chip.sec")[0].click()');
+    await sleep(600);
+
+    /* groups */
+    await cdp.eval('document.querySelector("[data-nav=groups]").click()');
+    await sleep(1000);
+    await check('group list rendered', 'document.querySelectorAll("#list-scroll .conv").length > 0');
+    await shot('ui-groups');
+    await cdp.eval('document.querySelector("#list-scroll .conv").click()');
+    await sleep(900);
+    await check('group chat opened', 'Boolean(document.querySelector("#gcomposer"))');
+    const gBefore = await cdp.eval('document.querySelectorAll(".msg").length');
+    await cdp.eval(`(() => {
+      const t = document.querySelector('#gcomposer');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(t, '群里测试消息 ' + Date.now());
+      t.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-act=send-group]').click();
+      return true;
+    })()`);
+    await sleep(1200);
+    const gAfter = await cdp.eval('document.querySelectorAll(".msg").length');
+    check('group send appends exactly one bubble', `(${gAfter} === ${gBefore} + 1)`);
+    await shot('ui-group-chat');
 
     /* agents */
     await cdp.eval('document.querySelector("[data-nav=agents]").click()');

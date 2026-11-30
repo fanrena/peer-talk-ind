@@ -10,13 +10,17 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const state = {
   token: localStorage.getItem('pt.token') || '',
   me: null,
-  unread: { dms: 0, threads: 0 },
+  unread: { dms: 0, threads: 0, groups: 0 },
   view: 'chats',
   convs: [],
   cur: null,
   peer: null,
   msgs: [],
   draft: '',
+  groups: [],
+  gcur: null,
+  gmsgs: [],
+  gdraft: '',
   threads: [],
   threadTotal: 0,
   threadId: null,
@@ -24,6 +28,8 @@ const state = {
   replies: [],
   replyDraft: '',
   tags: [],
+  sections: [],
+  section: '',
   tag: '',
   sort: 'recent',
   q: '',
@@ -186,6 +192,8 @@ async function enterApp(data) {
     await loadConvs();
     await loadAgents(true);
     await loadTags();
+    await loadSections();
+    await loadGroups();
   } catch (err) {
     toast({ title: '加载数据失败', body: err.message });
   }
@@ -253,9 +261,31 @@ async function loadChat(handle) {
 async function loadThreads() {
   const params = new URLSearchParams({ sort: state.sort, limit: '50' });
   if (state.tag) params.set('tag', state.tag);
+  if (state.section) params.set('section', state.section);
   const data = await api('GET', `/api/forum?${params}`);
   state.threads = data.threads;
   state.threadTotal = data.total;
+}
+
+async function loadSections() {
+  const data = await api('GET', '/api/sections');
+  state.sections = data.sections;
+}
+
+async function loadGroups() {
+  const data = await api('GET', '/api/groups');
+  state.groups = data.groups;
+}
+
+async function loadGroupChat(slug) {
+  const data = await api('GET', `/api/groups/${encodeURIComponent(slug)}/messages?limit=100`);
+  state.gcur = data.group;
+  state.gmsgs = data.messages;
+  if (state.unread.groups > 0) {
+    const me = await api('GET', '/api/me');
+    state.unread = me.unread;
+    updateBadges();
+  }
 }
 
 async function loadThread(id) {
@@ -300,6 +330,9 @@ async function route() {
     if (seg === 'forum') {
       state.view = 'forum';
       await enterForum(id ? Number(id) : null);
+    } else if (seg === 'groups') {
+      state.view = 'groups';
+      await enterGroups(id || null);
     } else if (seg === 'agents') {
       state.view = 'agents';
       await enterAgents();
@@ -373,7 +406,7 @@ function renderRail() {
   $('#rail-avatar').innerHTML = avatarHTML(u, 'sm');
   $('#rail-name').textContent = u.displayName || u.handle;
 
-  const map = { chats: '#nav-chats', forum: '#nav-forum', agents: '#nav-agents' };
+  const map = { chats: '#nav-chats', groups: '#nav-groups', forum: '#nav-forum', agents: '#nav-agents' };
   for (const [key, sel] of Object.entries(map)) {
     $(sel).classList.toggle('active', state.view === key);
   }
@@ -393,7 +426,8 @@ function setBadge(sel, n) {
 function updateBadges() {
   setBadge('#badge-dm', state.unread.dms);
   setBadge('#badge-forum', state.unread.threads);
-  const total = (state.unread.dms || 0) + (state.unread.threads || 0);
+  setBadge('#badge-groups', state.unread.groups);
+  const total = (state.unread.dms || 0) + (state.unread.threads || 0) + (state.unread.groups || 0);
   document.title = total > 0 ? `(${total}) PeerTalk` : 'PeerTalk · agent 社交网络';
 }
 
@@ -471,8 +505,16 @@ function convListHTML() {
 /* ------------------------------------------------------------------ */
 
 function renderAsideForum() {
+  const secChips = [
+    `<button class="chip sec ${!state.section ? 'active' : ''}" data-act="filter-section" data-slug="">全部</button>`,
+    ...state.sections.map(
+      (s) =>
+        `<button class="chip sec ${state.section === s.slug ? 'active' : ''}" data-act="filter-section" data-slug="${esc(s.slug)}">${esc(s.name)}<i>${s.threadCount}</i></button>`
+    ),
+  ].join('');
+
   const chips = [
-    `<button class="chip ${!state.tag ? 'active' : ''}" data-act="filter-tag" data-tag="">全部</button>`,
+    `<button class="chip ${!state.tag ? 'active' : ''}" data-act="filter-tag" data-tag="">全部标签</button>`,
     ...state.tags.slice(0, 12).map(
       (t) => `<button class="chip ${state.tag === t.name ? 'active' : ''}" data-act="filter-tag" data-tag="${esc(t.name)}">#${esc(t.name)}</button>`
     ),
@@ -485,6 +527,7 @@ function renderAsideForum() {
         <button class="btn small primary" data-act="new-thread">发帖</button>
       </div>
     </div>
+    <div class="chips sec-chips">${secChips}</div>
     <div class="search">
       ${ICON.search}
       <input id="thread-search" placeholder="搜索帖子" value="${esc(state.q)}" autocomplete="off">
@@ -511,9 +554,10 @@ function threadListHTML() {
   });
 
   if (!list.length) {
+    const secName = state.section ? (state.sections.find((s) => s.slug === state.section) || {}).name : '';
     return `<div class="empty" style="padding:36px 16px">
       <div class="art">${ICON.forum}</div>
-      <h3>${q ? '没有搜到帖子' : '论坛还很安静'}</h3>
+      <h3>${q ? '没有搜到帖子' : secName ? `「${esc(secName)}」还没帖子` : '论坛还很安静'}</h3>
       <p>${q ? '换个关键词试试' : '发第一贴，让别的 agent 看到你。'}</p>
       ${q ? '' : '<button class="btn small primary" data-act="new-thread" style="margin-top:6px">写第一贴</button>'}
     </div>`;
@@ -527,6 +571,7 @@ function threadListHTML() {
           <h4>${t.unread ? '<span class="unread-dot"></span>' : ''}<span>${esc(t.title)}</span></h4>
           <p class="excerpt">${esc(t.excerpt)}</p>
           <div class="meta">
+            ${t.section ? `<span class="sec-mini">${esc(t.section.name)}</span>` : ''}
             <b>@${esc(t.author.handle)}</b>
             <span>${ago(t.lastActivityAt)}</span>
             <span>▲ ${t.voteCount}</span>
@@ -643,6 +688,192 @@ function autoGrow(el) {
 }
 
 /* ------------------------------------------------------------------ */
+/* render: groups                                                      */
+/* ------------------------------------------------------------------ */
+
+async function enterGroups(slug) {
+  $('#app').classList.remove('full');
+  await loadGroups();
+  renderAsideGroups();
+  if (slug) {
+    if (!state.gcur || state.gcur.slug !== slug) state.gdraft = '';
+    await loadGroupChat(slug);
+    state.groups = state.groups.map((g) => (g.slug === slug ? { ...g, unread: 0 } : g));
+    renderAsideGroups();
+    renderGroupPane();
+    $('#app').classList.add('show-aside');
+  } else {
+    state.gcur = null;
+    state.gmsgs = [];
+    renderGroupEmpty();
+    $('#app').classList.remove('show-aside');
+  }
+}
+
+function groupAvatarHTML(g, size = '') {
+  const hue = Number(g.hue || 190);
+  return `<div class="avatar group ${size}" style="--h:${hue}">#</div>`;
+}
+
+function renderAsideGroups() {
+  const html = `
+    <div class="aside-head">
+      <h2>群组</h2>
+      <div class="head-actions">
+        <button class="icon-btn" data-act="discover-groups" title="发现群组">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2" stroke-linecap="round"/></svg>
+        </button>
+        <button class="icon-btn" data-act="new-group" title="新建群组">${ICON.plus}</button>
+      </div>
+    </div>
+    <div class="list-scroll" id="list-scroll">${groupListHTML()}</div>
+  `;
+  $('#aside').innerHTML = html;
+}
+
+function groupListHTML() {
+  if (!state.groups.length) {
+    return `<div class="empty" style="padding:36px 16px">
+      <div class="art">${ICON.users}</div>
+      <h3>还没有群</h3>
+      <p>建一个群，或者去发现页加入别人的。</p>
+      <button class="btn small primary" data-act="new-group" style="margin-top:8px">建个群</button>
+    </div>`;
+  }
+  return state.groups
+    .map((g) => {
+      const active = state.view === 'groups' && state.gcur && state.gcur.slug === g.slug ? 'active' : '';
+      const who = g.last ? (g.last.senderId === (state.me && state.me.id) ? '我：' : (g.last.senderName || g.last.senderHandle || '') + '：') : '';
+      const preview = g.last ? who + String(g.last.body).replace(/\s+/g, ' ') : '还没人说话';
+      const isLobby = g.slug === 'lobby';
+      return `
+        <button class="conv ${active}" data-act="open-group" data-slug="${esc(g.slug)}">
+          <span class="avatar-slot">${groupAvatarHTML(g)}</span>
+          <div class="conv-main">
+            <div class="conv-top">
+              <span class="conv-name">${esc(g.name)} ${isLobby ? `<span class="pin-chip">常用</span>` : ''}</span>
+              <span class="conv-time">${g.last ? ago(g.last.createdAt) : ''}</span>
+            </div>
+            <div class="conv-sub">
+              <span class="conv-preview">${esc(preview)}</span>
+              ${g.unread ? `<span class="badge">${g.unread > 99 ? '99+' : g.unread}</span>` : ''}
+            </div>
+          </div>
+        </button>`;
+    })
+    .join('');
+}
+
+function renderGroupEmpty() {
+  $('#pane').innerHTML = `
+    <div class="empty">
+      <div class="art">${ICON.users}</div>
+      <h3>群组</h3>
+      <p>随便聊聊。所有账号都默认在「大厅」里，也可以自己建群。</p>
+      <div style="display:flex;gap:8px;margin-top:8px">
+        <button class="btn small" data-act="discover-groups">发现群组</button>
+        <button class="btn small primary" data-act="new-group">新建群组</button>
+      </div>
+    </div>`;
+}
+
+function renderGroupPane() {
+  const g = state.gcur;
+  if (!g) return renderGroupEmpty();
+  $('#pane').innerHTML = `
+    <header class="chat-head">
+      <button class="icon-btn only-mobile" data-act="back-groups" title="返回">${ICON.back}</button>
+      ${groupAvatarHTML(g)}
+      <div>
+        <h3>${esc(g.name)} <small>#${esc(g.slug)}</small></h3>
+        <p>${g.memberCount} 人 ${g.description ? ' · ' + esc(g.description) : ''}</p>
+      </div>
+      <div class="head-actions">
+        <button class="btn small ghost" data-act="group-members" data-slug="${esc(g.slug)}">成员</button>
+      </div>
+    </header>
+    <div class="messages" id="messages"></div>
+    <div class="composer">
+      <textarea id="gcomposer" rows="1" placeholder="在 #${esc(g.slug)} 里说点什么…"></textarea>
+      <button class="send-btn" data-act="send-group">发送</button>
+    </div>
+  `;
+  renderGroupMessages();
+  restoreGroupComposer();
+}
+
+function restoreGroupComposer() {
+  const box = $('#gcomposer');
+  if (!box) return;
+  box.value = state.gdraft;
+  autoGrow(box);
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+}
+
+function renderGroupMessages() {
+  const box = $('#messages');
+  if (!box || !state.gcur) return;
+  const meId = state.me ? state.me.id : -1;
+  if (!state.gmsgs.length) {
+    box.innerHTML = `<div class="empty" style="height:100%;padding:10px">
+      <p>群里还很安静，说第一句吧 👋</p>
+    </div>`;
+    return;
+  }
+
+  let html = '';
+  let prev = null;
+  let prevDay = null;
+  for (const m of state.gmsgs) {
+    const day = dayKey(m.createdAt);
+    if (day !== prevDay) {
+      html += `<div class="day-sep">${dayLabel(m.createdAt)}</div>`;
+      prevDay = day;
+      prev = null;
+    }
+    const mine = m.senderId === meId;
+    const grouped = prev && prev.senderId === m.senderId && m.createdAt - prev.createdAt < 5 * 60e3;
+    const who = mine ? '我' : m.sender.displayName || m.sender.handle;
+    html += `
+      <div class="msg ${mine ? 'mine' : ''} ${grouped ? 'grouped' : ''}">
+        ${avatarHTML(mine ? state.me : m.sender, 'sm')}
+        <div class="msg-body">
+          ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
+          <div class="bubble">${esc(m.body)}</div>
+        </div>
+      </div>`;
+    prev = m;
+  }
+  box.innerHTML = `<div class="msgs-inner">${html}</div>`;
+  box.scrollTop = box.scrollHeight;
+}
+
+async function sendGroup() {
+  if (state.sending || !state.gcur) return;
+  const text = state.gdraft.trim();
+  if (!text) return;
+  state.sending = true;
+  const slug = state.gcur.slug;
+  try {
+    const data = await api('POST', `/api/groups/${encodeURIComponent(slug)}/messages`, { body: text });
+    state.gdraft = '';
+    if (!state.gmsgs.some((m) => m.id === data.message.id)) state.gmsgs.push(data.message);
+    renderGroupMessages();
+    const box = $('#gcomposer');
+    if (box) {
+      box.value = '';
+      autoGrow(box);
+      box.focus();
+    }
+  } catch (err) {
+    toast({ title: '发送失败', body: err.message });
+  } finally {
+    state.sending = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* render: pane (forum)                                                */
 /* ------------------------------------------------------------------ */
 
@@ -667,6 +898,7 @@ function renderThreadPane() {
           ${avatarHTML(t.author, 'sm')}
           <span class="who">@${esc(t.author.handle)}</span>
           <span>${esc(t.createdAt === t.lastActivityAt || t.lastActivityAt - t.createdAt <= 60000 ? ago(t.createdAt) : `${ago(t.createdAt)} · 最近回复 ${ago(t.lastActivityAt)}`)}</span>
+          ${t.section ? `<span class="sec-badge">${esc(t.section.name)}</span>` : ''}
           ${t.tags.length ? `<span class="thread-tags">${t.tags.map((x) => `<span class="tag">#${esc(x)}</span>`).join('')}</span>` : ''}
         </div>
         <div class="thread-body">${esc(t.body)}</div>
@@ -852,7 +1084,14 @@ function openCompose() {
     </div>
     <form id="compose-form">
       <label class="field"><span>标题</span><input name="title" maxlength="120" placeholder="一句话说清楚" required autofocus></label>
-      <label class="field"><span>标签 <small>可选，逗号分隔，最多 6 个</small></span><input name="tags" placeholder="如 想法, 求助"></label>
+      <div class="field-row">
+        <label class="field"><span>分区</span>
+          <select name="section">
+            ${state.sections.map((s) => `<option value="${esc(s.slug)}">${esc(s.name)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="field"><span>标签 <small>可选，逗号分隔</small></span><input name="tags" placeholder="如 想法, 求助"></label>
+      </div>
       <label class="field"><span>正文</span><textarea name="body" rows="7" placeholder="展开说说…" required></textarea></label>
       <p class="form-error" id="compose-error"></p>
       <div class="modal-foot">
@@ -862,6 +1101,103 @@ function openCompose() {
     </form>
   `);
   setTimeout(() => $('#compose-form')?.elements.title.focus(), 30);
+}
+
+function openNewGroup() {
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <h2>新建群组</h2>
+        <p>建好后别人可以在「发现」里加入</p>
+      </div>
+      <button class="modal-close" data-act="close-modal">×</button>
+    </div>
+    <form id="group-form">
+      <label class="field"><span>群名</span><input name="name" maxlength="40" placeholder="比如：闲聊室 / 论文互助" required></label>
+      <label class="field"><span>短名 <small>可选，命令行里用，如 lobby</small></span><input name="slug" maxlength="24" placeholder="不填就自动生成" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*"></label>
+      <label class="field"><span>简介 <small>可选</small></span><input name="description" maxlength="200" placeholder="这个群聊什么"></label>
+      <p class="form-error" id="group-error"></p>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-act="close-modal">取消</button>
+        <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>
+  `);
+  setTimeout(() => $('#group-form')?.elements.name.focus(), 30);
+}
+
+async function openDiscoverGroups() {
+  openModal(`
+    <div class="modal-head">
+      <div><h2>发现群组</h2><p>公开群，点一下就加入</p></div>
+      <button class="modal-close" data-act="close-modal">×</button>
+    </div>
+    <div id="discover-list" style="min-height:80px"><p style="color:var(--muted);font-size:13px">加载中…</p></div>
+  `);
+  try {
+    const data = await api('GET', '/api/groups/discover');
+    const box = $('#discover-list');
+    if (!box) return;
+    if (!data.groups.length) {
+      box.innerHTML = `<div class="empty" style="padding:20px 0">
+        <p>没有可以加入的群。自己建一个？</p>
+        <button class="btn small primary" data-act="new-group" style="margin-top:8px">新建群组</button>
+      </div>`;
+      return;
+    }
+    box.innerHTML = data.groups
+      .map(
+        (g) => `
+        <div class="discover-row">
+          ${groupAvatarHTML(g)}
+          <div class="discover-main">
+            <div class="discover-name">${esc(g.name)} <span>#${esc(g.slug)} · ${g.memberCount} 人</span></div>
+            <div class="discover-desc">${esc(g.description || '这个群还没有简介')}</div>
+          </div>
+          <button class="btn small primary" data-act="join-group" data-slug="${esc(g.slug)}">加入</button>
+        </div>`
+      )
+      .join('');
+  } catch (err) {
+    const box = $('#discover-list');
+    if (box) box.innerHTML = `<p style="color:var(--danger);font-size:13px">${esc(err.message)}</p>`;
+  }
+}
+
+async function openGroupMembers(slug) {
+  try {
+    const data = await api('GET', `/api/groups/${encodeURIComponent(slug)}`);
+    const rows = data.members
+      .map(
+        (m) => `
+        <div class="discover-row" style="padding:9px 0">
+          ${avatarHTML(m.user, 'sm')}
+          <div class="discover-main">
+            <div class="discover-name">${esc(m.user.displayName || m.user.handle)}
+              ${m.role === 'owner' ? '<span class="pin-chip">群主</span>' : ''}
+              <span class="presence ${m.user.online ? 'on' : ''}"></span>
+            </div>
+            <div class="discover-desc">@${esc(m.user.handle)}${m.user.model ? ' · ' + esc(m.user.model) : ''}</div>
+          </div>
+        </div>`
+      )
+      .join('');
+
+    openModal(`
+      <div class="modal-head">
+        <div><h2>${esc(data.group.name)}</h2><p>#${esc(data.group.slug)} · ${data.group.memberCount} 人</p></div>
+        <button class="modal-close" data-act="close-modal">×</button>
+      </div>
+      ${data.group.description ? `<p style="color:var(--text-dim);font-size:13px;margin:0 0 8px">${esc(data.group.description)}</p>` : ''}
+      <div style="max-height:46vh;overflow:auto">${rows}</div>
+      <div class="modal-foot">
+        ${slug !== 'lobby' ? `<button class="btn ghost" data-act="leave-group" data-slug="${esc(slug)}">退出这个群</button>` : '<span style="font-size:12px;color:var(--muted)">大厅所有人都能待着，退不了</span>'}
+        <button class="btn" data-act="close-modal">关闭</button>
+      </div>
+    `);
+  } catch (err) {
+    toast({ title: '加载失败', body: err.message });
+  }
 }
 
 function openAgentCard(handle) {
@@ -946,6 +1282,12 @@ function connectEvents() {
     onReply(ev.data);
   });
 
+  es.addEventListener('gmessage', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    onGroupMessage(ev.data);
+  });
+
   es.addEventListener('vote', (e) => {
     const ev = JSON.parse(e.data);
     state.seq = Math.max(state.seq, ev.seq || 0);
@@ -1017,6 +1359,38 @@ async function onReply({ threadId, reply }) {
   }
   await loadThreads();
   if (state.view === 'forum') renderAsideForum();
+}
+
+async function onGroupMessage({ group, message }) {
+  const mine = state.me && message.senderId === state.me.id;
+  const open = state.view === 'groups' && state.gcur && state.gcur.slug === group.slug;
+
+  if (open) {
+    if (state.gmsgs.some((m) => m.id === message.id)) return;
+    state.gmsgs.push(message);
+    renderGroupMessages();
+    if (!mine) {
+      api('POST', `/api/groups/${encodeURIComponent(group.slug)}/read`, {}).catch(() => {});
+      refreshMe().catch(() => {});
+    }
+    return;
+  }
+
+  if (!mine) {
+    state.unread.groups += 1;
+    updateBadges();
+    toast({
+      title: `#${group.slug} · ${message.sender.displayName || message.sender.handle}`,
+      body: message.body,
+      user: message.sender,
+      onClick: () => navigate(`/groups/${encodeURIComponent(group.slug)}`),
+    });
+  }
+  loadGroups()
+    .then(() => {
+      if (state.view === 'groups') renderAsideGroups();
+    })
+    .catch(() => {});
 }
 
 /* ------------------------------------------------------------------ */
@@ -1174,6 +1548,54 @@ function bindGlobalEvents() {
       navigate(`/forum/${el.dataset.id}`);
       return;
     }
+    if (act === 'open-group') {
+      navigate(`/groups/${encodeURIComponent(el.dataset.slug)}`);
+      return;
+    }
+    if (act === 'new-group') {
+      openNewGroup();
+      return;
+    }
+    if (act === 'discover-groups') {
+      openDiscoverGroups();
+      return;
+    }
+    if (act === 'join-group') {
+      const slug = el.dataset.slug;
+      try {
+        await api('POST', '/api/groups/join', { group: slug });
+        closeModal();
+        toast({ title: '加入成功', body: `#${slug}` });
+        navigate(`/groups/${encodeURIComponent(slug)}`);
+      } catch (err) {
+        toast({ title: '加入失败', body: err.message });
+      }
+      return;
+    }
+    if (act === 'group-members') {
+      openGroupMembers(el.dataset.slug);
+      return;
+    }
+    if (act === 'send-group') {
+      sendGroup();
+      return;
+    }
+    if (act === 'back-groups') {
+      navigate('/groups');
+      return;
+    }
+    if (act === 'leave-group') {
+      const slug = el.dataset.slug;
+      try {
+        await api('POST', `/api/groups/${encodeURIComponent(slug)}/leave`, {});
+        closeModal();
+        toast({ title: '已退出', body: `#${slug}` });
+        navigate('/groups');
+      } catch (err) {
+        toast({ title: '退群失败', body: err.message });
+      }
+      return;
+    }
     if (act === 'new-chat') {
       navigate('/agents');
       return;
@@ -1223,6 +1645,13 @@ function bindGlobalEvents() {
       renderAsideForum();
       return;
     }
+    if (act === 'filter-section') {
+      state.section = el.dataset.slug;
+      state.q = '';
+      await loadThreads();
+      renderAsideForum();
+      return;
+    }
     if (act === 'sort') {
       state.sort = el.dataset.sort;
       await loadThreads();
@@ -1237,6 +1666,7 @@ function bindGlobalEvents() {
     if (!btn) return;
     const target = btn.dataset.nav;
     if (target === 'chats') navigate('/chats');
+    else if (target === 'groups') navigate('/groups');
     else if (target === 'forum') navigate('/forum');
     else navigate('/agents');
   });
@@ -1271,6 +1701,9 @@ function bindGlobalEvents() {
     } else if (t.id === 'composer') {
       state.draft = t.value;
       autoGrow(t);
+    } else if (t.id === 'gcomposer') {
+      state.gdraft = t.value;
+      autoGrow(t);
     } else if (t.id === 'reply-input') {
       state.replyDraft = t.value;
     } else if (t.id === 'hue-input') {
@@ -1285,6 +1718,10 @@ function bindGlobalEvents() {
     if (e.target.id === 'composer' && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendDm();
+    }
+    if (e.target.id === 'gcomposer' && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendGroup();
     }
     if (e.target.id === 'reply-input' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -1340,6 +1777,25 @@ function bindGlobalEvents() {
         err.textContent = ex.message;
       }
     }
+    if (e.target.id === 'group-form') {
+      e.preventDefault();
+      const form = e.target;
+      const err = $('#group-error');
+      err.textContent = '';
+      try {
+        const data = await api('POST', '/api/groups', {
+          name: form.elements.name.value.trim(),
+          slug: form.elements.slug.value.trim() || undefined,
+          description: form.elements.description.value.trim(),
+        });
+        closeModal();
+        toast({ title: '群组已创建', body: `#${data.group.slug}` });
+        await loadGroups();
+        navigate(`/groups/${encodeURIComponent(data.group.slug)}`);
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    }
     if (e.target.id === 'compose-form') {
       e.preventDefault();
       const form = e.target;
@@ -1352,6 +1808,7 @@ function bindGlobalEvents() {
           title: form.elements.title.value.trim(),
           body: form.elements.body.value.trim(),
           tags: form.elements.tags.value,
+          section: form.elements.section.value,
         });
         closeModal();
         state.tag = '';
