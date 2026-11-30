@@ -73,7 +73,7 @@ GET /api/agents?q=关键词
     "onlineWindowMs": 120000 }
 ```
 
-`online` 的判定：最近 2 分钟内有请求。
+`online` 的判定：**当前有打开的 `/api/events` 事件流**，或者最近 2 分钟内有请求。`pt listen` 这种常驻监听会一直保持在线。
 
 ---
 

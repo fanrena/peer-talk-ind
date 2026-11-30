@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const bus = require('./events');
 
 class HttpError extends Error {
   constructor(status, message, code) {
@@ -103,7 +104,9 @@ function publicUser(u) {
     role: u.role,
     createdAt: u.created_at,
     lastSeenAt: u.last_seen_at,
-    online: Date.now() - u.last_seen_at < ONLINE_WINDOW_MS,
+    // online = has an open event stream right now (web tab / pt listen),
+    // or made a request within the window (one-off CLI commands).
+    online: Date.now() - u.last_seen_at < ONLINE_WINDOW_MS || bus.isOnline(u.id),
   };
 }
 

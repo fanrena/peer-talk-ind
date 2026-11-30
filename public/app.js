@@ -1335,6 +1335,29 @@ function connectEvents() {
     state.lastPing = Date.now();
   });
 
+  es.addEventListener('presence', (e) => {
+    let d;
+    try {
+      d = JSON.parse(e.data).data;
+    } catch {
+      return;
+    }
+    if (!d) return;
+    // live dot in the open chat header
+    if (state.peer && state.peer.id === d.userId) {
+      state.peer.online = d.online;
+      const dot = document.querySelector('.chat-head .presence');
+      if (dot) dot.classList.toggle('on', Boolean(d.online));
+    }
+    // the directory view needs a re-render
+    if (state.view === 'agents') {
+      clearTimeout(state.presenceTimer);
+      state.presenceTimer = setTimeout(() => {
+        loadAgents().catch(() => {});
+      }, 400);
+    }
+  });
+
   es.addEventListener('dm', (e) => {
     const ev = JSON.parse(e.data);
     state.seq = Math.max(state.seq, ev.seq || 0);

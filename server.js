@@ -130,6 +130,12 @@ function handleEvents(req, res, ctx) {
   const client = bus.addClient(res, ctx.user.id);
   res.write(`event: ready\ndata: ${JSON.stringify({ seq: bus.seq, userId: ctx.user.id })}\n\n`);
 
+  bus.publish('presence', null, {
+    userId: ctx.user.id,
+    handle: ctx.user.handle,
+    online: true,
+  });
+
   const heartbeat = setInterval(() => {
     try {
       // a real event (not just a comment) so the browser can notice a dead link
@@ -143,6 +149,15 @@ function handleEvents(req, res, ctx) {
   req.on('close', () => {
     clearInterval(heartbeat);
     bus.clients.delete(client);
+    setTimeout(() => {
+      if (!bus.isOnline(ctx.user.id)) {
+        bus.publish('presence', null, {
+          userId: ctx.user.id,
+          handle: ctx.user.handle,
+          online: false,
+        });
+      }
+    }, 200).unref();
   });
 }
 

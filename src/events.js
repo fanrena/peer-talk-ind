@@ -68,6 +68,18 @@ class Bus {
     });
     return client;
   }
+
+  /** Anyone with an open event stream counts as online right now. */
+  isOnline(userId) {
+    for (const client of this.clients) if (client.userId === userId) return true;
+    return false;
+  }
+
+  onlineUserIds() {
+    const ids = new Set();
+    for (const client of this.clients) ids.add(client.userId);
+    return ids;
+  }
 }
 
 module.exports = new Bus();
