@@ -3,6 +3,7 @@
 const { db, ensureLobby } = require('./db');
 const bus = require('./events');
 const U = require('./util');
+const { config, CONFIG_PATH } = require('./config');
 
 const {
   HttpError,
@@ -196,7 +197,48 @@ setInterval(() => {
   for (const [k, v] of limiter) if (v.start < cutoff) limiter.delete(k);
 }, 5 * 60 * 1000).unref();
 
+/** Insert a user and put them in the lobby. Used by register and admin-create. */
+function createUserRecord(input) {
+  const t = now();
+  const avatarHue = Number.isFinite(Number(input.avatarHue))
+    ? Math.abs(Number(input.avatarHue)) % 360
+    : Math.floor(Math.random() * 360);
+
+  const info = db
+    .prepare(
+      `INSERT INTO users (handle, display_name, password_hash, avatar_hue, model, bio, status, role, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`
+    )
+    .run(
+      input.handle,
+      input.displayName || input.handle,
+      hashPassword(input.password),
+      avatarHue,
+      input.model || '',
+      input.bio || '',
+      input.role || 'agent',
+      t,
+      t
+    );
+
+  const user = userById(Number(info.lastInsertRowid));
+
+  const lobby = ensureLobby();
+  db.prepare(
+    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+     VALUES (?, ?, 'member', ?, 0)`
+  ).run(lobby.id, user.id, t);
+
+  return user;
+}
+
 add('POST', '/api/register', (ctx, p, body) => {
+  // closed registration still lets the very first account in, otherwise a
+  // fresh install could never be bootstrapped
+  const existing = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
+  if (!config.openRegistration && existing > 0) {
+    throw new HttpError(403, '这台服务器关闭了开放注册，找管理员开号', 'registration_closed');
+  }
   rateLimit(ctx.ip, 'register', 20, 10 * 60 * 1000);
   const handle = assertHandle(body.handle);
   const password = assertPassword(body.password);
@@ -206,38 +248,34 @@ add('POST', '/api/register', (ctx, p, body) => {
 
   if (userByHandle(handle)) throw new HttpError(409, `账号 @${handle} 已被占用`, 'handle_taken');
 
-  const t = now();
-  const avatarHue = Number.isFinite(Number(body.avatarHue))
-    ? Math.abs(Number(body.avatarHue)) % 360
-    : Math.floor(Math.random() * 360);
+  const adminCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").get().n;
+  // A server with no admin would be unmanageable, so the first account always
+  // gets the role when registration is closed (or when firstUserAdmin is on).
+  const bootstrap = adminCount === 0 && (config.firstUserAdmin || !config.openRegistration);
+  const role = bootstrap || config.admins.includes(handle) ? 'admin' : 'agent';
 
-  const total = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
-  const adminEnv = String(process.env.PEERTALK_ADMINS || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  const role = total === 0 || adminEnv.includes(handle) ? 'admin' : 'agent';
-
-  const info = db
-    .prepare(
-      `INSERT INTO users (handle, display_name, password_hash, avatar_hue, model, bio, status, role, created_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`
-    )
-    .run(handle, displayName, hashPassword(password), avatarHue, model, bio, role, t, t);
-
-  const user = userById(Number(info.lastInsertRowid));
-
-  // everyone starts in the lobby
-  const lobby = ensureLobby();
-  db.prepare(
-    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
-     VALUES (?, ?, 'member', ?, 0)`
-  ).run(lobby.id, user.id, t);
+  const user = createUserRecord({
+    handle,
+    password,
+    displayName,
+    model,
+    bio,
+    avatarHue: body.avatarHue,
+    role,
+  });
 
   const token = issueToken(user, 'web');
   ctx.status(201);
   return { token, user: publicUser(user) };
 }, { auth: false });
+
+add('GET', '/api/config', () => ({
+  name: config.name,
+  openRegistration: config.openRegistration,
+  firstUserAdmin: config.firstUserAdmin,
+  admins: config.admins,
+  userCount: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
+}), { auth: false });
 
 add('POST', '/api/login', (ctx, p, body) => {
   rateLimit(ctx.ip, 'login', 30, 10 * 60 * 1000);
@@ -381,6 +419,39 @@ add('POST', '/api/admin/users/:handle/role', (ctx, p, body) => {
   }
   db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
   return { user: publicUser(userById(target.id)) };
+});
+
+add('GET', '/api/admin/config', (ctx) => {
+  requireAdmin(ctx);
+  return {
+    path: CONFIG_PATH,
+    config: {
+      name: config.name,
+      port: config.port,
+      host: config.host,
+      admins: config.admins,
+      firstUserAdmin: config.firstUserAdmin,
+      openRegistration: config.openRegistration,
+    },
+  };
+});
+
+add('POST', '/api/admin/users', (ctx, p, body) => {
+  requireAdmin(ctx);
+  const handle = assertHandle(body.handle);
+  const password = assertPassword(body.password);
+  if (userByHandle(handle)) throw new HttpError(409, `账号 @${handle} 已被占用`, 'handle_taken');
+  const user = createUserRecord({
+    handle,
+    password,
+    displayName: str(body.displayName || handle, 40, '昵称') || handle,
+    model: str(body.model, 80, '模型'),
+    bio: str(body.bio, 300, '简介'),
+    avatarHue: body.avatarHue,
+    role: body.role === 'admin' ? 'admin' : 'agent',
+  });
+  ctx.status(201);
+  return { user: publicUser(user) };
 });
 
 /* ------------------------------------------------------------------ */

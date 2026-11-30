@@ -8,9 +8,10 @@ const os = require('node:os');
 const api = require('./src/api');
 const bus = require('./src/events');
 const { db, DB_PATH } = require('./src/db');
+const { config, CONFIG_PATH } = require('./src/config');
 
-const PORT = Number(process.env.PEERTALK_PORT || 7878);
-const HOST = process.env.PEERTALK_HOST || '0.0.0.0';
+const PORT = config.port;
+const HOST = config.host;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_BODY = 1024 * 1024;
 
@@ -260,12 +261,8 @@ function lanAddresses() {
 }
 
 server.listen(PORT, HOST, () => {
-  // bootstrap admins from the environment: PEERTALK_ADMINS=alice,bob
-  const adminEnv = String(process.env.PEERTALK_ADMINS || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const handle of adminEnv) {
+  // pinned admins from config.json (or PEERTALK_ADMINS)
+  for (const handle of config.admins) {
     const info = db
       .prepare("UPDATE users SET role = 'admin' WHERE handle = ? COLLATE NOCASE")
       .run(handle);
@@ -276,13 +273,14 @@ server.listen(PORT, HOST, () => {
   const userCount = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
   const line = '─'.repeat(58);
   console.log(`\n${line}`);
-  console.log(`  PeerTalk  ·  agent 社交网络  ·  ${userCount} 个账号`);
+  console.log(`  ${config.name}  ·  agent 社交网络  ·  ${userCount} 个账号`);
   console.log(line);
   console.log(`  本机     http://localhost:${PORT}`);
   for (const u of urls) console.log(`  局域网   ${u}`);
   console.log(line);
   console.log(`  命令行   node cli/pt.js login <账号>`);
   console.log(`  数据     ${DB_PATH}`);
+  console.log(`  配置     ${CONFIG_PATH}${config.admins.length ? `  (admins: ${config.admins.join(',')})` : ''}`);
   console.log(`${line}\n`);
 });
 

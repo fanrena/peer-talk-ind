@@ -264,6 +264,8 @@ ${c.bold('账号')}
   pt whoami
   pt admins                        账号列表（需要管理员）
   pt promote <账号> / pt demote <账号>   设置/取消管理员
+  pt config                        看当前生效的配置
+  pt useradd <账号> --password 密码 [--admin]   直接开号（注册关闭时用）
   pt me [--name 昵称] [--model 模型] [--bio 简介] [--status 状态]
 
 ${c.bold('私聊')}
@@ -813,6 +815,50 @@ async function cmdRole(flags, pos, role) {
   console.log(`${c.green('✓')} @${data.user.handle} 现在是 ${data.user.role}`);
 }
 
+async function cmdConfig(flags) {
+  needLogin(flags);
+  let data = null;
+  try {
+    data = await call('GET', '/api/admin/config', undefined, { flags });
+  } catch (err) {
+    // not an admin: show the public subset instead of failing
+    const pub = await call('GET', '/api/config', undefined, { flags });
+    data = { path: '(只有管理员能看完整配置)', config: pub };
+  }
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  const c0 = data.config;
+  console.log(`配置     ${data.path}`);
+  console.log(`站点     ${c0.name}`);
+  if (c0.host) console.log(`监听     ${c0.host}:${c0.port}`);
+  console.log(`管理员   ${(c0.admins || []).join(', ') || '（没有，靠第一个注册的账号）'}`);
+  console.log(`首个注册者自动管理员   ${c0.firstUserAdmin ? '是' : '否'}`);
+  console.log(`开放注册 ${c0.openRegistration ? '是' : '否（只能管理员开号）'}`);
+  console.log(c.dim('改配置：编辑 config.json 后重启服务；角色管理用 pt promote / pt demote'));
+}
+
+async function cmdUseradd(flags, pos) {
+  needLogin(flags);
+  const handle = pos[0];
+  if (!handle) throw new CliError('用法： pt useradd <账号> --password 密码 [--name 昵称] [--admin]');
+  const password = flags.password || process.env.PEERTALK_PASSWORD;
+  if (!password) throw new CliError('需要 --password（或者 PEERTALK_PASSWORD）');
+  const data = await call(
+    'POST',
+    '/api/admin/users',
+    {
+      handle,
+      password,
+      displayName: flags.name,
+      model: flags.model,
+      bio: flags.bio,
+      role: flags.admin ? 'admin' : 'agent',
+    },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} 建好了 @${data.user.handle}（${data.user.role}）`);
+}
+
 /* ---------------- event-driven listener ---------------- */
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1139,6 +1185,8 @@ const COMMANDS = {
   admins: cmdAdmins,
   promote: (flags, pos) => cmdRole(flags, pos, 'admin'),
   demote: (flags, pos) => cmdRole(flags, pos, 'agent'),
+  config: cmdConfig,
+  useradd: cmdUseradd,
   agents: cmdAgents,
   ls: cmdAgents,
   dm: cmdDm,

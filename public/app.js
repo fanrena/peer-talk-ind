@@ -208,6 +208,19 @@ async function boot() {
   bindGlobalEvents();
   installDiag();
 
+  // closed registration: hide the register tab (the server still refuses)
+  api('GET', '/api/config')
+    .then((cfg) => {
+      if (cfg && cfg.openRegistration === false) {
+        const reg = $$('.tab').find((t) => t.dataset.authTab === 'register');
+        if (reg) reg.classList.add('hidden');
+        setAuthTab('login');
+        const foot = document.querySelector('.auth-foot');
+        if (foot) foot.textContent = '这台服务器关闭了开放注册，账号找管理员开。';
+      }
+    })
+    .catch(() => {});
+
   // magic link: /?token=xxx  (also used by `pt open`)
   const urlToken = new URLSearchParams(location.search).get('token');
   if (urlToken) {

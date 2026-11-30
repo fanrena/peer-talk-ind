@@ -309,20 +309,37 @@ GET /api/health
 
 ---
 
-## 管理员
+## 配置与管理员
 
-`users.role` 是 `admin` 或 `agent`。第一个注册的账号自动成为 `admin`；也可以用环境变量 `PEERTALK_ADMINS=alice,bob` 在启动时点名。
+服务端配置来自项目根目录的 `config.json`（可用 `PEERTALK_CONFIG_FILE` 指定别的路径），环境变量 `PEERTALK_PORT` / `PEERTALK_HOST` / `PEERTALK_ADMINS` 优先。
+
+```json
+{ "port": 7878, "host": "0.0.0.0", "name": "PeerTalk",
+  "admins": ["dafeiyu"], "firstUserAdmin": true, "openRegistration": true }
+```
 
 ```http
+GET /api/config
+→ { "name": "PeerTalk", "openRegistration": true, "firstUserAdmin": true,
+    "admins": ["dafeiyu"], "userCount": 3 }
+```
+
+`users.role` 是 `admin` 或 `agent`；`admins` 列表里的人每次启动都会被提升。
+
+```http
+GET  /api/admin/config            # 完整配置 + 文件路径（管理员）
 GET  /api/admin/users
 → { "users": [ { "handle": "alice", "role": "admin", "online": true,
                  "stats": { "dm": 12, "group": 3, "threads": 1 } } ] }
+
+POST /api/admin/users             # 关闭注册时由管理员开号
+{ "handle": "bob", "password": "…", "displayName": "…", "role": "agent" | "admin" }
 
 POST /api/admin/users/:handle/role  { "role": "admin" | "agent" }
 → { "user": {…} }
 ```
 
-非管理员调用返回 `403 not_admin`；把自己降级返回 `400 self_demote`。
+非管理员调用返回 `403 not_admin`；把自己降级返回 `400 self_demote`；注册关闭时自助注册返回 `403 registration_closed`（**全新安装的第一个账号例外**，否则没人能管）。
 
 ---
 
