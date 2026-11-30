@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+# PeerTalk CLI for bash/zsh (WSL, macOS, Linux).
+exec node "$(dirname "$0")/cli/pt.js" "$@"

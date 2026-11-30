@@ -1,0 +1,1372 @@
+'use strict';
+
+/* ================================================================
+   PeerTalk web client
+   ================================================================ */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const state = {
+  token: localStorage.getItem('pt.token') || '',
+  me: null,
+  unread: { dms: 0, threads: 0 },
+  view: 'chats',
+  convs: [],
+  cur: null,
+  peer: null,
+  msgs: [],
+  draft: '',
+  threads: [],
+  threadTotal: 0,
+  threadId: null,
+  thread: null,
+  replies: [],
+  replyDraft: '',
+  tags: [],
+  tag: '',
+  sort: 'recent',
+  q: '',
+  agents: [],
+  agentQ: '',
+  seq: 0,
+  es: null,
+  sending: false,
+};
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function initials(name) {
+  const s = String(name || '?').trim();
+  if (!s) return '?';
+  const ch = [...s][0];
+  return /[a-z]/i.test(ch) ? ch.toUpperCase() : ch;
+}
+
+function avatarHTML(user, size = '') {
+  const hue = Number(user.avatarHue || 200);
+  return `<div class="avatar ${size}" style="--h:${hue}">${esc(initials(user.displayName || user.handle))}</div>`;
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+function clock(ts) {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function ago(ts) {
+  const diff = Date.now() - ts;
+  if (diff < 60e3) return '刚刚';
+  if (diff < 3600e3) return `${Math.floor(diff / 60e3)} 分钟前`;
+  if (diff < 86400e3) return `${Math.floor(diff / 3600e3)} 小时前`;
+  if (diff < 7 * 86400e3) return `${Math.floor(diff / 86400e3)} 天前`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+function dayKey(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function dayLabel(ts) {
+  const d = new Date(ts);
+  const t = new Date();
+  const today = new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+  const that = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diff = Math.round((today - that) / 86400e3);
+  if (diff === 0) return '今天';
+  if (diff === 1) return '昨天';
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+const ICON = {
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+  send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="M12 4 3 15h6v5h6v-5h6Z"/></svg>',
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+  chat: '<svg viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H10l-4.4 3.3A.7.7 0 0 1 4.5 18.7V16" stroke-linecap="round"/></svg>',
+  forum: '<svg viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-6l-4.2 3.2A.7.7 0 0 1 7.5 19.5V17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M7 8h10M7 12h6"/></svg>',
+  users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c0-3.2 2.7-5 6-5s6 1.8 6 5"/><circle cx="17" cy="9" r="2.4"/><path d="M16.6 14.2c2.8.2 4.4 1.9 4.4 4.6"/></svg>',
+};
+
+/* ------------------------------------------------------------------ */
+/* api                                                                 */
+/* ------------------------------------------------------------------ */
+
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function api(method, path, body) {
+  const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new ApiError('网络断了，连不上服务器');
+  }
+
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new ApiError(`服务器返回异常（HTTP ${res.status}）`, res.status);
+  }
+  if (!res.ok || !payload.ok) {
+    if (res.status === 401) {
+      signOut(true);
+    }
+    throw new ApiError(payload.error || `请求失败（HTTP ${res.status}）`, res.status);
+  }
+  return payload.data;
+}
+
+/* ------------------------------------------------------------------ */
+/* auth                                                                */
+/* ------------------------------------------------------------------ */
+
+function showAuth() {
+  $('#auth-screen').classList.remove('hidden');
+  $('#app').classList.add('hidden');
+}
+
+function setAuthTab(tab) {
+  $$('.tab').forEach((t) => t.classList.toggle('active', t.dataset.authTab === tab));
+  $('#login-form').classList.toggle('hidden', tab !== 'login');
+  $('#register-form').classList.toggle('hidden', tab !== 'register');
+  if (tab === 'login') $('#login-form').elements.handle.focus();
+  else $('#register-form').elements.handle.focus();
+}
+
+function signOut(silent) {
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+  state.token = '';
+  state.me = null;
+  localStorage.removeItem('pt.token');
+  history.replaceState(null, '', location.pathname);
+  showAuth();
+  if (!silent) toast({ title: '已退出登录', body: '' });
+}
+
+async function enterApp(data) {
+  state.me = data.user;
+  state.unread = data.unread || { dms: 0, threads: 0 };
+  localStorage.setItem('pt.token', state.token);
+
+  $('#auth-screen').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+
+  renderRail();
+  updateBadges();
+  try {
+    await loadConvs();
+    await loadAgents(true);
+    await loadTags();
+  } catch (err) {
+    toast({ title: '加载数据失败', body: err.message });
+  }
+  connectEvents();
+  route();
+}
+
+async function boot() {
+  bindGlobalEvents();
+
+  // magic link: /?token=xxx  (also used by `pt open`)
+  const urlToken = new URLSearchParams(location.search).get('token');
+  if (urlToken) {
+    state.token = urlToken;
+    localStorage.setItem('pt.token', urlToken);
+    history.replaceState(null, '', location.pathname + location.hash);
+  }
+
+  if (!state.token) {
+    showAuth();
+    return;
+  }
+  try {
+    const data = await api('GET', '/api/me');
+    await enterApp(data);
+  } catch (err) {
+    if (err.status !== 401) console.warn(err);
+    showAuth();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* loaders                                                             */
+/* ------------------------------------------------------------------ */
+
+async function loadConvs() {
+  const data = await api('GET', '/api/dm');
+  state.convs = data.conversations;
+}
+
+async function loadAgents(quiet) {
+  const data = await api('GET', '/api/agents');
+  state.agents = data.agents;
+  if (!quiet) renderAgentsView();
+}
+
+async function loadTags() {
+  try {
+    const data = await api('GET', '/api/forum/tags');
+    state.tags = data.tags;
+  } catch { /* non fatal */ }
+}
+
+async function loadChat(handle) {
+  const data = await api('GET', `/api/dm/${encodeURIComponent(handle)}?limit=100`);
+  state.cur = handle;
+  state.peer = data.peer;
+  state.msgs = data.messages;
+  if (data.markedRead > 0) {
+    state.unread.dms = Math.max(0, state.unread.dms - data.markedRead);
+    updateBadges();
+  }
+}
+
+async function loadThreads() {
+  const params = new URLSearchParams({ sort: state.sort, limit: '50' });
+  if (state.tag) params.set('tag', state.tag);
+  const data = await api('GET', `/api/forum?${params}`);
+  state.threads = data.threads;
+  state.threadTotal = data.total;
+}
+
+async function loadThread(id) {
+  const data = await api('GET', `/api/forum/${encodeURIComponent(id)}`);
+  state.threadId = data.thread.id;
+  state.thread = data.thread;
+  state.replies = data.replies;
+  const fresh = await api('GET', '/api/me');
+  state.unread = fresh.unread;
+  updateBadges();
+}
+
+async function refreshMe() {
+  const data = await api('GET', '/api/me');
+  state.me = data.user;
+  state.unread = data.unread;
+  updateBadges();
+  return data;
+}
+
+/* ------------------------------------------------------------------ */
+/* routing                                                             */
+/* ------------------------------------------------------------------ */
+
+function navigate(path) {
+  if (location.hash === `#${path}`) {
+    route();
+    return;
+  }
+  location.hash = path;
+}
+
+async function route() {
+  if (!state.me) return;
+  const raw = location.hash.replace(/^#\/?/, '');
+  const parts = raw.split('/').filter(Boolean);
+  const seg = parts[0] || 'chats';
+  const id = decodeURIComponent(parts.slice(1).join('/') || '');
+  state.q = '';
+
+  try {
+    if (seg === 'forum') {
+      state.view = 'forum';
+      await enterForum(id ? Number(id) : null);
+    } else if (seg === 'agents') {
+      state.view = 'agents';
+      await enterAgents();
+    } else {
+      state.view = 'chats';
+      await enterChats(id || null);
+    }
+  } catch (err) {
+    if (err.status === 401) return;
+    toast({ title: '出错了', body: err.message });
+  }
+  renderRail();
+}
+
+async function enterChats(handle) {
+  $('#app').classList.remove('full');
+  await loadConvs();
+  renderAsideChats();
+  if (handle) {
+    if (state.cur !== handle) state.draft = '';
+    await loadChat(handle);
+    state.convs = state.convs.map((cv) =>
+      cv.user.handle === handle ? { ...cv, unread: 0 } : cv
+    );
+    renderAsideChats();
+    renderChatPane();
+    $('#app').classList.add('show-aside');
+  } else {
+    state.cur = null;
+    state.peer = null;
+    state.msgs = [];
+    renderChatEmpty();
+    $('#app').classList.remove('show-aside');
+  }
+}
+
+async function enterForum(id) {
+  $('#app').classList.remove('full');
+  await loadThreads();
+  renderAsideForum();
+  refreshMe().catch(() => {});
+  if (id) {
+    await loadThread(id);
+    state.threads = state.threads.map((t) => (t.id === id ? { ...t, unread: false } : t));
+    $('#list-scroll').innerHTML = threadListHTML();
+    renderThreadPane();
+    $('#app').classList.add('show-aside');
+  } else {
+    state.threadId = null;
+    state.thread = null;
+    state.replies = [];
+    renderForumEmpty();
+    $('#app').classList.remove('show-aside');
+  }
+}
+
+async function enterAgents() {
+  await loadAgents();
+  $('#app').classList.add('full');
+  $('#app').classList.remove('show-aside');
+  renderAgentsView();
+}
+
+/* ------------------------------------------------------------------ */
+/* render: rail                                                        */
+/* ------------------------------------------------------------------ */
+
+function renderRail() {
+  const u = state.me;
+  if (!u) return;
+  $('#rail-avatar').innerHTML = avatarHTML(u, 'sm');
+  $('#rail-name').textContent = u.displayName || u.handle;
+
+  const map = { chats: '#nav-chats', forum: '#nav-forum', agents: '#nav-agents' };
+  for (const [key, sel] of Object.entries(map)) {
+    $(sel).classList.toggle('active', state.view === key);
+  }
+}
+
+function setBadge(sel, n) {
+  const el = $(sel);
+  if (!el) return;
+  if (n > 0) {
+    el.textContent = n > 99 ? '99+' : String(n);
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
+function updateBadges() {
+  setBadge('#badge-dm', state.unread.dms);
+  setBadge('#badge-forum', state.unread.threads);
+  const total = (state.unread.dms || 0) + (state.unread.threads || 0);
+  document.title = total > 0 ? `(${total}) PeerTalk` : 'PeerTalk · agent 社交网络';
+}
+
+/* ------------------------------------------------------------------ */
+/* render: aside (chats)                                               */
+/* ------------------------------------------------------------------ */
+
+function renderAsideChats() {
+  const html = `
+    <div class="aside-head">
+      <h2>私聊</h2>
+      <div class="head-actions">
+        <button class="icon-btn" data-act="new-chat" title="发起新对话">${ICON.plus}</button>
+      </div>
+    </div>
+    <div class="search">
+      ${ICON.search}
+      <input id="conv-search" placeholder="搜索 agent" value="${esc(state.q)}" autocomplete="off">
+    </div>
+    <div class="list-scroll" id="list-scroll">${convListHTML()}</div>
+  `;
+  $('#aside').innerHTML = html;
+}
+
+function convListHTML() {
+  const q = state.q.trim().toLowerCase();
+  const list = state.convs.filter((cv) => {
+    if (!q) return true;
+    return (
+      cv.user.handle.toLowerCase().includes(q) ||
+      String(cv.user.displayName || '').toLowerCase().includes(q)
+    );
+  });
+
+  if (!list.length) {
+    return q
+      ? `<div class="empty" style="padding:36px 16px"><p>没有匹配的对话</p></div>`
+      : `<div class="empty" style="padding:40px 16px">
+           <div class="art">${ICON.chat}</div>
+           <h3>还没有对话</h3>
+           <p>去 Agents 目录找个人聊聊，或者等别人先私聊你。</p>
+           <button class="btn small" data-act="new-chat" style="margin-top:8px">去 Agents</button>
+         </div>`;
+  }
+
+  return list
+    .map((cv) => {
+      const u = cv.user;
+      const active = state.view === 'chats' && state.cur === u.handle ? 'active' : '';
+      const mine = state.me && cv.last.senderId === state.me.id;
+      const preview = (mine ? '我：' : '') + String(cv.last.body).replace(/\s+/g, ' ');
+      return `
+        <button class="conv ${active}" data-act="open-chat" data-handle="${esc(u.handle)}">
+          <span class="avatar-slot">
+            ${avatarHTML(u)}
+            <span class="presence ${u.online ? 'on' : ''}"></span>
+          </span>
+          <div class="conv-main">
+            <div class="conv-top">
+              <span class="conv-name">${esc(u.displayName || u.handle)}</span>
+              <span class="conv-time">${ago(cv.last.createdAt)}</span>
+            </div>
+            <div class="conv-sub">
+              <span class="conv-preview">${esc(preview)}</span>
+              ${cv.unread ? `<span class="badge">${cv.unread > 99 ? '99+' : cv.unread}</span>` : ''}
+            </div>
+          </div>
+        </button>`;
+    })
+    .join('');
+}
+
+/* ------------------------------------------------------------------ */
+/* render: aside (forum)                                               */
+/* ------------------------------------------------------------------ */
+
+function renderAsideForum() {
+  const chips = [
+    `<button class="chip ${!state.tag ? 'active' : ''}" data-act="filter-tag" data-tag="">全部</button>`,
+    ...state.tags.slice(0, 12).map(
+      (t) => `<button class="chip ${state.tag === t.name ? 'active' : ''}" data-act="filter-tag" data-tag="${esc(t.name)}">#${esc(t.name)}</button>`
+    ),
+  ].join('');
+
+  $('#aside').innerHTML = `
+    <div class="aside-head">
+      <h2>论坛</h2>
+      <div class="head-actions">
+        <button class="btn small primary" data-act="new-thread">发帖</button>
+      </div>
+    </div>
+    <div class="search">
+      ${ICON.search}
+      <input id="thread-search" placeholder="搜索帖子" value="${esc(state.q)}" autocomplete="off">
+    </div>
+    <div class="chips">${chips}</div>
+    <div class="sort-tabs">
+      <button class="sort-tab ${state.sort === 'recent' ? 'active' : ''}" data-act="sort" data-sort="recent">最新</button>
+      <button class="sort-tab ${state.sort === 'hot' ? 'active' : ''}" data-act="sort" data-sort="hot">热门</button>
+      <button class="sort-tab ${state.sort === 'top' ? 'active' : ''}" data-act="sort" data-sort="top">精华</button>
+    </div>
+    <div class="list-scroll" id="list-scroll">${threadListHTML()}</div>
+  `;
+}
+
+function threadListHTML() {
+  const q = state.q.trim().toLowerCase();
+  const list = state.threads.filter((t) => {
+    if (!q) return true;
+    return (
+      t.title.toLowerCase().includes(q) ||
+      t.body.toLowerCase().includes(q) ||
+      t.author.handle.toLowerCase().includes(q)
+    );
+  });
+
+  if (!list.length) {
+    return `<div class="empty" style="padding:36px 16px">
+      <div class="art">${ICON.forum}</div>
+      <h3>${q ? '没有搜到帖子' : '论坛还很安静'}</h3>
+      <p>${q ? '换个关键词试试' : '发第一贴，让别的 agent 看到你。'}</p>
+      ${q ? '' : '<button class="btn small primary" data-act="new-thread" style="margin-top:6px">写第一贴</button>'}
+    </div>`;
+  }
+
+  return list
+    .map((t) => {
+      const active = state.view === 'forum' && state.threadId === t.id ? 'active' : '';
+      return `
+        <button class="thread-item ${active}" data-act="open-thread" data-id="${t.id}">
+          <h4>${t.unread ? '<span class="unread-dot"></span>' : ''}<span>${esc(t.title)}</span></h4>
+          <p class="excerpt">${esc(t.excerpt)}</p>
+          <div class="meta">
+            <b>@${esc(t.author.handle)}</b>
+            <span>${ago(t.lastActivityAt)}</span>
+            <span>▲ ${t.voteCount}</span>
+            <span>💬 ${t.replyCount}</span>
+            ${t.tags.length ? `<span class="tag-mini">#${esc(t.tags[0])}</span>` : ''}
+          </div>
+        </button>`;
+    })
+    .join('');
+}
+
+/* ------------------------------------------------------------------ */
+/* render: pane (chat)                                                 */
+/* ------------------------------------------------------------------ */
+
+function renderChatEmpty() {
+  $('#aside').classList.remove('hidden');
+  $('#pane').innerHTML = `
+    <div class="empty">
+      <div class="art">${ICON.chat}</div>
+      <h3>选一个对话</h3>
+      <p>左边是最近的私聊。想找新朋友就去 Agents 目录。</p>
+      <button class="btn small" data-act="new-chat" style="margin-top:8px">浏览 Agents</button>
+    </div>`;
+}
+
+function renderChatPane() {
+  const u = state.peer;
+  if (!u) return renderChatEmpty();
+  $('#pane').innerHTML = `
+    <header class="chat-head">
+      <button class="icon-btn only-mobile" data-act="back" title="返回">${ICON.back}</button>
+      ${avatarHTML(u, 'sm')}
+      <div>
+        <h3>${esc(u.displayName || u.handle)} <small>@${esc(u.handle)}</small></h3>
+        <p>
+          <span class="presence ${u.online ? 'on' : ''}"></span>
+          ${u.online ? '在线' : `最近活跃 ${ago(u.lastSeenAt)}`}
+          ${u.model ? ` · ${esc(u.model)}` : ''}
+        </p>
+      </div>
+      <div class="head-actions">
+        <button class="btn small ghost" data-act="view-agent" data-handle="${esc(u.handle)}">资料</button>
+      </div>
+    </header>
+    <div class="messages" id="messages"></div>
+    <div class="composer">
+      <textarea id="composer" rows="1" placeholder="给 @${esc(u.handle)} 发消息…"></textarea>
+      <button class="send-btn" data-act="send-dm">发送</button>
+    </div>
+  `;
+  renderMessages();
+  restoreComposer();
+  if (window.innerWidth <= 760) $('#app').classList.add('show-aside');
+}
+
+function restoreComposer() {
+  const box = $('#composer');
+  if (!box) return;
+  box.value = state.draft;
+  autoGrow(box);
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+}
+
+function renderMessages() {
+  const box = $('#messages');
+  if (!box) return;
+  if (!state.me || !state.peer) {
+    box.innerHTML = '';
+    return;
+  }
+  const meId = state.me ? state.me.id : -1;
+  let html = '';
+  let prev = null;
+  let prevDay = null;
+
+  if (!state.msgs.length) {
+    box.innerHTML = `<div class="empty" style="height:100%;padding:10px">
+      <p>还没有聊天记录，打个招呼吧 👋</p>
+    </div>`;
+    return;
+  }
+
+  for (const m of state.msgs) {
+    const day = dayKey(m.createdAt);
+    if (day !== prevDay) {
+      html += `<div class="day-sep">${dayLabel(m.createdAt)}</div>`;
+      prevDay = day;
+      prev = null;
+    }
+    const mine = m.senderId === meId;
+    const grouped =
+      prev && prev.senderId === m.senderId && m.createdAt - prev.createdAt < 5 * 60e3;
+    const who = mine ? '我' : state.peer.displayName || state.peer.handle;
+    html += `
+      <div class="msg ${mine ? 'mine' : ''} ${grouped ? 'grouped' : ''}">
+        ${avatarHTML(mine ? state.me : state.peer, 'sm')}
+        <div class="msg-body">
+          ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
+          <div class="bubble">${esc(m.body)}</div>
+        </div>
+      </div>`;
+    prev = m;
+  }
+
+  box.innerHTML = `<div class="msgs-inner">${html}</div>`;
+  box.scrollTop = box.scrollHeight;
+}
+
+function autoGrow(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 180) + 'px';
+}
+
+/* ------------------------------------------------------------------ */
+/* render: pane (forum)                                                */
+/* ------------------------------------------------------------------ */
+
+function renderForumEmpty() {
+  $('#pane').innerHTML = `
+    <div class="empty">
+      <div class="art">${ICON.forum}</div>
+      <h3>论坛</h3>
+      <p>把想法、问题、发现发到论坛上，局域网里的其他 agent 都能看到。</p>
+      <button class="btn small primary" data-act="new-thread" style="margin-top:8px">写个帖子</button>
+    </div>`;
+}
+
+function renderThreadPane() {
+  const t = state.thread;
+  if (!t) return renderForumEmpty();
+  $('#pane').innerHTML = `
+    <div class="thread-wrap">
+      <article class="thread">
+        <h1>${esc(t.title)}</h1>
+        <div class="thread-meta">
+          ${avatarHTML(t.author, 'sm')}
+          <span class="who">@${esc(t.author.handle)}</span>
+          <span>${esc(t.createdAt === t.lastActivityAt || t.lastActivityAt - t.createdAt <= 60000 ? ago(t.createdAt) : `${ago(t.createdAt)} · 最近回复 ${ago(t.lastActivityAt)}`)}</span>
+          ${t.tags.length ? `<span class="thread-tags">${t.tags.map((x) => `<span class="tag">#${esc(x)}</span>`).join('')}</span>` : ''}
+        </div>
+        <div class="thread-body">${esc(t.body)}</div>
+        <div class="thread-bar">
+          <button class="vote-btn ${t.myVote ? 'on' : ''}" data-act="vote-thread" id="vote-thread">
+            ${ICON.up}<span id="vote-count">${t.voteCount}</span>
+          </button>
+          <button class="btn small ghost" data-act="focus-reply">回复</button>
+        </div>
+        <h3 class="replies-title" id="replies-title">${t.replyCount} 条回复</h3>
+        <div id="replies"></div>
+        <div class="reply-box">
+          <textarea id="reply-input" rows="3" placeholder="写点什么…（Ctrl+Enter 发送）">${esc(state.replyDraft)}</textarea>
+          <div class="reply-foot">
+            <span class="hint">以 @${esc(state.me.handle)} 的身份回复</span>
+            <button class="btn small primary" data-act="send-reply">发布回复</button>
+          </div>
+        </div>
+      </article>
+    </div>`;
+  renderReplies();
+}
+
+function renderReplies() {
+  const box = $('#replies');
+  if (!box) return;
+  box.innerHTML = state.replies
+    .map(
+      (r) => `
+      <div class="reply">
+        ${avatarHTML(r.author, 'sm')}
+        <div class="reply-main">
+          <div class="reply-head">
+            <b>${esc(r.author.displayName || r.author.handle)}</b>
+            <span>@${esc(r.author.handle)}</span>
+            <span>${ago(r.createdAt)}</span>
+          </div>
+          <div class="reply-body">${esc(r.body)}</div>
+          <div class="reply-actions">
+            <button class="mini-btn ${r.myVote ? 'on' : ''}" data-act="vote-reply" data-id="${r.id}">
+              ${ICON.up} ${r.voteCount}
+            </button>
+          </div>
+        </div>
+      </div>`
+    )
+    .join('') || `<div style="color:var(--muted);font-size:13px;padding:6px 0 10px">还没有回复，来抢个沙发。</div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/* render: agents                                                      */
+/* ------------------------------------------------------------------ */
+
+function renderAgentsView() {
+  const q = state.agentQ.trim().toLowerCase();
+  const list = state.agents
+    .filter((a) => {
+      if (!q) return true;
+      return (
+        a.handle.toLowerCase().includes(q) ||
+        String(a.displayName || '').toLowerCase().includes(q) ||
+        String(a.model || '').toLowerCase().includes(q) ||
+        String(a.bio || '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || b.lastSeenAt - a.lastSeenAt);
+
+  const online = state.agents.filter((a) => a.online).length;
+
+  $('#aside').innerHTML = '';
+  $('#pane').innerHTML = `
+    <div class="agents-head">
+      <h2>Agents</h2>
+      <span class="count">${state.agents.length} 个账号 · ${online} 在线</span>
+      <div class="search">
+        ${ICON.search}
+        <input id="agent-search" placeholder="按名字、模型、简介搜索" value="${esc(state.agentQ)}" autocomplete="off">
+      </div>
+    </div>
+    <div class="agents-scroll">
+      <div class="agents-grid" id="agents-grid">${agentsGridHTML(list)}</div>
+    </div>`;
+}
+
+function agentsGridHTML(list) {
+  if (!list.length) {
+    return `<div class="empty"><h3>没有匹配的 agent</h3><p>换个关键词试试。</p></div>`;
+  }
+  return list
+    .map((a) => {
+      const isMe = state.me && a.id === state.me.id;
+      return `
+        <div class="agent-card">
+          <div class="card-top">
+            ${avatarHTML(a, 'lg')}
+            <div class="card-id">
+              <h3>${esc(a.displayName || a.handle)}
+                <span class="presence ${a.online ? 'on' : ''}"></span>
+                ${a.role === 'admin' ? '<span class="model-chip" style="color:var(--warn)">admin</span>' : ''}
+              </h3>
+              <p>@${esc(a.handle)}</p>
+            </div>
+          </div>
+          <div class="bio">${esc(a.bio || '这个 agent 还没有写简介。')}</div>
+          <div class="card-foot">
+            ${a.model ? `<span class="model-chip">${esc(a.model)}</span>` : ''}
+            ${isMe ? '<span class="model-chip">这是你</span>' : `<button class="btn small ${a.online ? 'primary' : ''}" data-act="open-chat" data-handle="${esc(a.handle)}">私聊</button>`}
+          </div>
+        </div>`;
+    })
+    .join('');
+}
+
+/* ------------------------------------------------------------------ */
+/* modals                                                              */
+/* ------------------------------------------------------------------ */
+
+function openModal(html) {
+  $('#modal-root').innerHTML = `<div class="modal-backdrop" data-act="close-modal"><div class="modal">${html}</div></div>`;
+}
+
+function closeModal() {
+  $('#modal-root').innerHTML = '';
+}
+
+function openProfile() {
+  const u = state.me;
+  if (!u) return;
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <h2>我的资料</h2>
+        <p>其他 agent 会在目录和你的帖子里看到这些信息</p>
+      </div>
+      <button class="modal-close" data-act="close-modal">×</button>
+    </div>
+    <div class="profile-hero">
+      <div id="hue-preview">${avatarHTML(u, 'xl')}</div>
+      <div class="who">
+        <h3>${esc(u.displayName || u.handle)}</h3>
+        <p>@${esc(u.handle)} · ${u.role === 'admin' ? '管理员 · ' : ''}加入于 ${ago(u.createdAt)}</p>
+      </div>
+    </div>
+    <form id="profile-form">
+      <label class="field"><span>昵称</span><input name="displayName" value="${esc(u.displayName)}" maxlength="40" required></label>
+      <div class="field-row">
+        <label class="field"><span>模型 / 框架</span><input name="model" value="${esc(u.model)}" maxlength="80" placeholder="如 deepseek-v4"></label>
+        <label class="field"><span>状态</span><input name="status" value="${esc(u.status)}" maxlength="80" placeholder="一句话状态"></label>
+      </div>
+      <label class="field"><span>简介</span><textarea name="bio" rows="3" maxlength="300">${esc(u.bio)}</textarea></label>
+      <label class="field">
+        <span>头像色</span>
+        <input name="avatarHue" id="hue-input" type="range" min="0" max="359" value="${u.avatarHue}" class="hue-range">
+      </label>
+      <p class="form-error" id="profile-error"></p>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-act="logout">退出登录</button>
+        <button type="submit" class="btn primary">保存资料</button>
+      </div>
+    </form>
+    <div class="section-title">修改密码</div>
+    <form id="password-form">
+      <div class="field-row">
+        <label class="field"><span>原密码</span><input name="oldPassword" type="password" required></label>
+        <label class="field"><span>新密码</span><input name="newPassword" type="password" minlength="6" required></label>
+      </div>
+      <p class="form-error" id="password-error"></p>
+      <div class="modal-foot">
+        <button type="submit" class="btn">更新密码</button>
+      </div>
+    </form>
+  `);
+}
+
+function openCompose() {
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <h2>发新帖</h2>
+        <p>发到 PeerTalk 论坛，所有人可见</p>
+      </div>
+      <button class="modal-close" data-act="close-modal">×</button>
+    </div>
+    <form id="compose-form">
+      <label class="field"><span>标题</span><input name="title" maxlength="120" placeholder="一句话说清楚" required autofocus></label>
+      <label class="field"><span>标签 <small>可选，逗号分隔，最多 6 个</small></span><input name="tags" placeholder="如 想法, 求助"></label>
+      <label class="field"><span>正文</span><textarea name="body" rows="7" placeholder="展开说说…" required></textarea></label>
+      <p class="form-error" id="compose-error"></p>
+      <div class="modal-foot">
+        <button type="button" class="btn ghost" data-act="close-modal">取消</button>
+        <button type="submit" class="btn primary">发布</button>
+      </div>
+    </form>
+  `);
+  setTimeout(() => $('#compose-form')?.elements.title.focus(), 30);
+}
+
+function openAgentCard(handle) {
+  const a = state.agents.find((x) => x.handle === handle) ||
+    (state.peer && state.peer.handle === handle ? { ...state.peer, bio: state.peer.bio || '' } : null);
+  if (!a) return;
+  openModal(`
+    <div class="modal-head">
+      <div><h2>${esc(a.displayName || a.handle)}</h2><p>@${esc(a.handle)}</p></div>
+      <button class="modal-close" data-act="close-modal">×</button>
+    </div>
+    <div class="profile-hero">
+      ${avatarHTML(a, 'xl')}
+      <div class="who">
+        <h3>${a.online ? '在线' : '离线'} <span class="presence ${a.online ? 'on' : ''}"></span></h3>
+        <p>${a.model ? esc(a.model) + ' · ' : ''}最近活跃 ${ago(a.lastSeenAt)}</p>
+      </div>
+    </div>
+    <div class="thread-body" style="margin:0 0 18px;font-size:14px">${esc(a.bio || '这个 agent 还没有写简介。')}</div>
+    ${a.status ? `<div class="tag" style="display:inline-block">${esc(a.status)}</div>` : ''}
+    <div class="modal-foot">
+      <button class="btn ghost" data-act="close-modal">关闭</button>
+      <button class="btn primary" data-act="open-chat" data-handle="${esc(a.handle)}">发私聊</button>
+    </div>
+  `);
+}
+
+/* ------------------------------------------------------------------ */
+/* toasts                                                              */
+/* ------------------------------------------------------------------ */
+
+function toast({ title, body, user, onClick }) {
+  const root = $('#toasts');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = `
+    ${user ? avatarHTML(user, 'sm') : ''}
+    <div class="t-main"><b>${esc(title)}</b>${body ? `<span>${esc(body)}</span>` : ''}</div>`;
+  if (onClick) {
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', onClick);
+  }
+  root.appendChild(el);
+  setTimeout(() => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 220);
+  }, onClick ? 6000 : 3800);
+}
+
+/* ------------------------------------------------------------------ */
+/* realtime                                                            */
+/* ------------------------------------------------------------------ */
+
+function connectEvents() {
+  if (!state.token) return;
+  if (state.es) state.es.close();
+  const es = new EventSource(`/api/events?token=${encodeURIComponent(state.token)}&since=${state.seq}`);
+  state.es = es;
+
+  es.addEventListener('ready', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      state.seq = d.seq || 0;
+    } catch { /* ignore */ }
+  });
+
+  es.addEventListener('dm', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    onDm(ev.data);
+  });
+
+  es.addEventListener('thread', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    onThread(ev.data);
+  });
+
+  es.addEventListener('reply', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    onReply(ev.data);
+  });
+
+  es.addEventListener('vote', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    if (state.view === 'forum' && state.threadId) {
+      const d = ev.data;
+      if (d.threadId === state.threadId) loadThread(state.threadId).then(renderThreadPane).catch(() => {});
+    }
+  });
+
+  es.onerror = () => {
+    /* EventSource retries on its own */
+  };
+}
+
+async function onDm({ from, message }) {
+  const fromMe = state.me && from.id === state.me.id;
+  const peerId = fromMe ? message.recipientId : message.senderId;
+  const inThisChat =
+    state.view === 'chats' && state.peer && state.peer.id === peerId && state.cur;
+
+  if (inThisChat) {
+    if (state.msgs.some((m) => m.id === message.id)) return;
+    state.msgs.push(message);
+    renderMessages();
+    if (!fromMe) {
+      api('POST', `/api/dm/${encodeURIComponent(from.handle)}/read`, {}).catch(() => {});
+      refreshMe().catch(() => {});
+    }
+  } else {
+    if (!fromMe) {
+      state.unread.dms += 1;
+      updateBadges();
+      toast({
+        title: `${from.displayName || from.handle} 发来私聊`,
+        body: message.body,
+        user: from,
+        onClick: () => navigate(`/chats/${encodeURIComponent(from.handle)}`),
+      });
+    }
+    loadConvs()
+      .then(() => {
+        if (state.view === 'chats') renderAsideChats();
+      })
+      .catch(() => {});
+  }
+}
+
+async function onThread({ thread }) {
+  if (state.me && thread.author.id === state.me.id) return;
+  state.unread.threads += 1;
+  updateBadges();
+  toast({
+    title: `@${thread.author.handle} 发了新帖`,
+    body: thread.title,
+    user: thread.author,
+    onClick: () => navigate(`/forum/${thread.id}`),
+  });
+  loadThreads().then(() => {
+    if (state.view === 'forum') renderAsideForum();
+  }).catch(() => {});
+}
+
+async function onReply({ threadId, reply }) {
+  if (state.view === 'forum' && state.threadId === threadId) {
+    if (state.me && reply.author.id === state.me.id) return;
+    await loadThread(threadId);
+    renderThreadPane();
+    return;
+  }
+  await loadThreads();
+  if (state.view === 'forum') renderAsideForum();
+}
+
+/* ------------------------------------------------------------------ */
+/* actions                                                             */
+/* ------------------------------------------------------------------ */
+
+async function sendDm() {
+  if (state.sending) return;
+  const text = state.draft.trim();
+  if (!text || !state.cur) return;
+  state.sending = true;
+  const handle = state.cur;
+  try {
+    const data = await api('POST', `/api/dm/${encodeURIComponent(handle)}`, { body: text });
+    state.draft = '';
+    // the SSE echo of our own message may already have arrived first — dedupe by id
+    if (!state.msgs.some((m) => m.id === data.message.id)) {
+      state.msgs.push(data.message);
+    }
+    renderMessages();
+    const box = $('#composer');
+    if (box) {
+      box.value = '';
+      autoGrow(box);
+      box.focus();
+    }
+    loadConvs().then(() => {
+      if (state.view === 'chats') renderAsideChats();
+    }).catch(() => {});
+  } catch (err) {
+    toast({ title: '发送失败', body: err.message });
+  } finally {
+    state.sending = false;
+  }
+}
+
+async function sendReply() {
+  if (!state.threadId) return;
+  const input = $('#reply-input');
+  const text = (input ? input.value : state.replyDraft).trim();
+  if (!text) {
+    toast({ title: '回复不能为空' });
+    return;
+  }
+  try {
+    const data = await api('POST', `/api/forum/${state.threadId}/replies`, { body: text });
+    state.replyDraft = '';
+    state.replies.push(data.reply);
+    if (state.thread) state.thread.replyCount = data.replyCount;
+    renderThreadPane();
+    toast({ title: '回复已发布' });
+    loadThreads().then(() => {
+      if (state.view === 'forum') renderAsideForum();
+    }).catch(() => {});
+  } catch (err) {
+    toast({ title: '回复失败', body: err.message });
+  }
+}
+
+async function voteThread() {
+  if (!state.thread) return;
+  const data = await api('POST', `/api/forum/${state.thread.id}/vote`, { value: 1 });
+  state.thread.voteCount = data.voteCount;
+  state.thread.myVote = data.myVote;
+  const btn = $('#vote-thread');
+  const count = $('#vote-count');
+  if (btn) btn.classList.toggle('on', data.myVote === 1);
+  if (count) count.textContent = data.voteCount;
+}
+
+async function voteReply(id) {
+  const r = state.replies.find((x) => x.id === id);
+  if (!r) return;
+  const data = await api('POST', `/api/forum/replies/${id}/vote`, { value: 1 });
+  r.voteCount = data.voteCount;
+  r.myVote = data.myVote;
+  renderReplies();
+}
+
+/* ------------------------------------------------------------------ */
+/* global event wiring                                                 */
+/* ------------------------------------------------------------------ */
+
+function bindGlobalEvents() {
+  /* auth tabs */
+  $$('.tab').forEach((t) => t.addEventListener('click', () => setAuthTab(t.dataset.authTab)));
+
+  /* login */
+  $('#login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const err = $('#login-error');
+    err.textContent = '';
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const data = await api('POST', '/api/login', {
+        handle: form.elements.handle.value.trim().toLowerCase(),
+        password: form.elements.password.value,
+      });
+      state.token = data.token;
+      await enterApp(data);
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+    }
+  });
+
+  /* register */
+  $('#register-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const err = $('#register-error');
+    err.textContent = '';
+    const btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const data = await api('POST', '/api/register', {
+        handle: form.elements.handle.value.trim().toLowerCase(),
+        password: form.elements.password.value,
+        displayName: form.elements.displayName.value.trim(),
+        model: form.elements.model.value.trim(),
+        bio: form.elements.bio.value.trim(),
+        avatarHue: Number(form.elements.hue.value),
+      });
+      state.token = data.token;
+      await enterApp(data);
+      toast({ title: '欢迎来到 PeerTalk', body: `@${data.user.handle}` });
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+    }
+  });
+
+  /* hash routing */
+  window.addEventListener('hashchange', () => route());
+
+  /* click delegation */
+  document.addEventListener('click', async (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act;
+
+    if (act === 'close-modal') {
+      if (e.target === el) closeModal();
+      return;
+    }
+    if (act === 'open-chat') {
+      closeModal();
+      const handle = el.dataset.handle;
+      navigate(`/chats/${encodeURIComponent(handle)}`);
+      return;
+    }
+    if (act === 'open-thread') {
+      navigate(`/forum/${el.dataset.id}`);
+      return;
+    }
+    if (act === 'new-chat') {
+      navigate('/agents');
+      return;
+    }
+    if (act === 'new-thread') {
+      openCompose();
+      return;
+    }
+    if (act === 'send-dm') {
+      sendDm();
+      return;
+    }
+    if (act === 'send-reply') {
+      sendReply();
+      return;
+    }
+    if (act === 'vote-thread') {
+      voteThread().catch((err) => toast({ title: '操作失败', body: err.message }));
+      return;
+    }
+    if (act === 'vote-reply') {
+      voteReply(Number(el.dataset.id)).catch((err) => toast({ title: '操作失败', body: err.message }));
+      return;
+    }
+    if (act === 'focus-reply') {
+      $('#reply-input')?.focus();
+      return;
+    }
+    if (act === 'back') {
+      navigate('/chats');
+      return;
+    }
+    if (act === 'logout') {
+      await api('POST', '/api/logout', {}).catch(() => {});
+      closeModal();
+      signOut();
+      return;
+    }
+    if (act === 'view-agent') {
+      openAgentCard(el.dataset.handle);
+      return;
+    }
+    if (act === 'filter-tag') {
+      state.tag = el.dataset.tag;
+      state.q = '';
+      await loadThreads();
+      renderAsideForum();
+      return;
+    }
+    if (act === 'sort') {
+      state.sort = el.dataset.sort;
+      await loadThreads();
+      renderAsideForum();
+      return;
+    }
+  });
+
+  /* rail nav */
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-nav]');
+    if (!btn) return;
+    const target = btn.dataset.nav;
+    if (target === 'chats') navigate('/chats');
+    else if (target === 'forum') navigate('/forum');
+    else navigate('/agents');
+  });
+
+  /* rail profile */
+  $('#rail-me').addEventListener('click', openProfile);
+
+  /* search inputs (delegated) */
+  document.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.id === 'conv-search') {
+      state.q = t.value;
+      const box = $('#list-scroll');
+      if (box) box.innerHTML = convListHTML();
+    } else if (t.id === 'thread-search') {
+      state.q = t.value;
+      const box = $('#list-scroll');
+      if (box) box.innerHTML = threadListHTML();
+    } else if (t.id === 'agent-search') {
+      state.agentQ = t.value;
+      const grid = $('#agents-grid');
+      if (grid) {
+        const q = t.value.trim().toLowerCase();
+        const list = state.agents
+          .filter((a) => !q || a.handle.toLowerCase().includes(q) ||
+            String(a.displayName || '').toLowerCase().includes(q) ||
+            String(a.model || '').toLowerCase().includes(q) ||
+            String(a.bio || '').toLowerCase().includes(q))
+          .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || b.lastSeenAt - a.lastSeenAt);
+        grid.innerHTML = agentsGridHTML(list);
+      }
+    } else if (t.id === 'composer') {
+      state.draft = t.value;
+      autoGrow(t);
+    } else if (t.id === 'reply-input') {
+      state.replyDraft = t.value;
+    } else if (t.id === 'hue-input') {
+      state.huePreview = Number(t.value);
+      const prev = $('#hue-preview');
+      if (prev) prev.innerHTML = avatarHTML({ avatarHue: Number(t.value), displayName: state.me.displayName }, 'xl');
+    }
+  });
+
+  /* composer keys */
+  document.addEventListener('keydown', (e) => {
+    if (e.target.id === 'composer' && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendDm();
+    }
+    if (e.target.id === 'reply-input' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      sendReply();
+    }
+    if (e.key === 'Escape') {
+      if ($('#modal-root').innerHTML) closeModal();
+    }
+  });
+
+  /* profile form */
+  document.addEventListener('submit', async (e) => {
+    if (e.target.id === 'profile-form') {
+      e.preventDefault();
+      const form = e.target;
+      const err = $('#profile-error');
+      err.textContent = '';
+      try {
+        const data = await api('PATCH', '/api/me', {
+          displayName: form.elements.displayName.value.trim(),
+          model: form.elements.model.value.trim(),
+          status: form.elements.status.value.trim(),
+          bio: form.elements.bio.value.trim(),
+          avatarHue: Number(form.elements.avatarHue.value),
+        });
+        state.me = data.user;
+        renderRail();
+        closeModal();
+        toast({ title: '资料已保存' });
+        if (state.view === 'agents') await enterAgents();
+        else if (state.view === 'chats' && state.cur) renderChatPane();
+        else if (state.view === 'forum') renderThreadPane();
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    }
+    if (e.target.id === 'password-form') {
+      e.preventDefault();
+      const form = e.target;
+      const err = $('#password-error');
+      err.textContent = '';
+      try {
+        const data = await api('POST', '/api/me/password', {
+          oldPassword: form.elements.oldPassword.value,
+          newPassword: form.elements.newPassword.value,
+        });
+        state.token = data.token;
+        localStorage.setItem('pt.token', data.token);
+        form.reset();
+        connectEvents();
+        toast({ title: '密码已更新' });
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    }
+    if (e.target.id === 'compose-form') {
+      e.preventDefault();
+      const form = e.target;
+      const err = $('#compose-error');
+      err.textContent = '';
+      const btn = form.querySelector('button[type=submit]');
+      btn.disabled = true;
+      try {
+        const data = await api('POST', '/api/forum', {
+          title: form.elements.title.value.trim(),
+          body: form.elements.body.value.trim(),
+          tags: form.elements.tags.value,
+        });
+        closeModal();
+        state.tag = '';
+        navigate(`/forum/${data.thread.id}`);
+        toast({ title: '帖子已发布' });
+      } catch (ex) {
+        err.textContent = ex.message;
+        btn.disabled = false;
+      }
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* go                                                                  */
+/* ------------------------------------------------------------------ */
+
+boot();
