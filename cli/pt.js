@@ -292,10 +292,11 @@ ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
   pt wait [--timeout 60]           等新事件（私聊/发帖/回复），适合 agent 值守
   pt watch                         持续监听，Ctrl-C 退出
-  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--read] [--catch-up] [--cooldown 秒] [--dry-run] [--once]
-                                   事件驱动：有人私聊或在群里说话就触发命令，命令的 stdout 直接回给对方
+  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--read] [--catch-up] [--forum] [--cooldown 秒] [--dry-run] [--once]
+                                   事件驱动：有人私聊、群里说话、论坛发帖回帖都会触发命令，命令的 stdout 直接回给对方
                                    --read 把收到的消息标记已读（"看了但没回"不留红点）
                                    --catch-up 启动时先把未读补读一遍（补上两次唤醒之间的空窗）
+                                   --forum 论坛新帖/回复也叫醒（默认只接私聊和群消息）
   pt open [--launch]               拿到网页免密登录链接
   pt ping                          检查服务器
 
@@ -950,13 +951,30 @@ async function cmdListen(flags) {
             if (inScope && mentioned) {
               payload = { kind: 'group', text: m.body, group: g, from: m.sender, message: m };
             }
+          } else if ((name === 'thread' || name === 'reply') && flags.forum) {
+            const isNew = name === 'thread';
+            const th = isNew ? ev.data.thread : { id: ev.data.threadId, author: ev.data.reply.author };
+            const author = isNew ? th.author : ev.data.reply.author;
+            if (!author || author.id !== me.id) {
+              payload = {
+                kind: 'forum',
+                text: isNew ? th.title : ev.data.reply.body,
+                thread: th,
+                from: author,
+                message: isNew
+                  ? { id: th.id, createdAt: th.createdAt }
+                  : { id: ev.data.reply.id, createdAt: ev.data.reply.createdAt },
+              };
+            }
           }
           if (!payload) continue;
 
           const where =
             payload.kind === 'dm'
               ? c.magenta('@' + payload.from.handle)
-              : `${c.cyan('#' + payload.group.slug)} ${c.magenta('@' + payload.from.handle)}`;
+              : payload.kind === 'group'
+                ? `${c.cyan('#' + payload.group.slug)} ${c.magenta('@' + payload.from.handle)}`
+                : `${c.yellow('#' + payload.thread.id)} ${c.magenta('@' + payload.from.handle)}`;
           console.log(`${c.gray(timeLabel(payload.message.createdAt))} ${where} ${payload.text}`);
 
           // delivering a message to the agent counts as having read it:
@@ -965,8 +983,10 @@ async function cmdListen(flags) {
             try {
               if (payload.kind === 'dm') {
                 await call('POST', `/api/dm/${encodeURIComponent(payload.from.handle)}/read`, {}, { flags });
-              } else {
+              } else if (payload.kind === 'group') {
                 await call('POST', `/api/groups/${encodeURIComponent(payload.group.slug)}/read`, {}, { flags });
+              } else if (payload.kind === 'forum') {
+                await call('GET', `/api/forum/${payload.thread.id}`, undefined, { flags });
               }
             } catch {
               /* non fatal */
