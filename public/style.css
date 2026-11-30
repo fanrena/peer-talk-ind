@@ -1107,6 +1107,52 @@ a { color: var(--accent); text-decoration: none; }
   border-top: 1px solid var(--line);
 }
 
+.mention-pop {
+  position: fixed;
+  z-index: 70;
+  background: #121926;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  padding: 6px;
+  max-height: 264px;
+  overflow-y: auto;
+}
+.mention-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.mention-row.active,
+.mention-row:hover {
+  background: rgba(94, 234, 212, 0.1);
+}
+.mention-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.mention-who b {
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mention-who span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.mention-empty {
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .toasts {
   position: fixed;
   top: 18px;

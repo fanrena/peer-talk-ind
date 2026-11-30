@@ -426,6 +426,33 @@ async function main() {
     const afterSse = await cdp.eval('document.querySelectorAll(".msg").length');
     check('sse pushes exactly one message', `(${afterSse} === ${after} + 1)`);
 
+    /* @ mention autocomplete */
+    await cdp.eval(`(() => {
+      const t = document.querySelector('#composer');
+      t.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(t, '@');
+      t.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await sleep(500);
+    await check('mention popup opens', 'Boolean(document.querySelector("#mention-pop:not(.hidden) .mention-row"))');
+    await shot('ui-mention');
+    await cdp.eval(
+      `document.querySelector('#mention-pop .mention-row').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`
+    );
+    await sleep(300);
+    const mentionValue = await cdp.eval('document.querySelector("#composer")?.value || ""');
+    check('mention inserts @name', /^@\S+\s$/.test(mentionValue) ? 'true' : 'false');
+    console.log('  mention value:', JSON.stringify(mentionValue));
+    await cdp.eval(`(() => {
+      const t = document.querySelector('#composer');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(t, '');
+      t.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+
     /* forum */
     await cdp.eval('document.querySelector("[data-nav=forum]").click()');
     await sleep(1200);

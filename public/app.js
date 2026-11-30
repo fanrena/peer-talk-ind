@@ -625,7 +625,7 @@ function renderChatPane() {
     </header>
     <div class="messages" id="messages"></div>
     <div class="composer">
-      <textarea id="composer" rows="1" placeholder="给 @${esc(u.handle)} 发消息…"></textarea>
+      <textarea id="composer" rows="1" placeholder="发消息…（输入 @ 可以提到谁）"></textarea>
       <button class="send-btn" data-act="send-dm">发送</button>
     </div>
   `;
@@ -691,6 +691,102 @@ function renderMessages() {
 function autoGrow(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(el.scrollHeight, 180) + 'px';
+}
+
+/* ------------------------------------------------------------------ */
+/* @ mention autocomplete                                              */
+/* ------------------------------------------------------------------ */
+
+const mention = { open: false, items: [], index: 0, start: 0, end: 0, target: null, el: null };
+const MENTION_INPUTS = ['composer', 'gcomposer', 'reply-input'];
+
+function mentionEl() {
+  if (!mention.el) {
+    const d = document.createElement('div');
+    d.className = 'mention-pop hidden';
+    d.id = 'mention-pop';
+    document.body.appendChild(d);
+    d.addEventListener('mousedown', (e) => {
+      const row = e.target.closest('[data-mention]');
+      if (row) {
+        e.preventDefault();
+        pickMention(Number(row.dataset.mention));
+      }
+    });
+    mention.el = d;
+  }
+  return mention.el;
+}
+
+function hideMentions() {
+  if (mention.el) mention.el.classList.add('hidden');
+  mention.open = false;
+  mention.target = null;
+}
+
+function mentionQuery(el) {
+  const pos = el.selectionStart == null ? el.value.length : el.selectionStart;
+  const m = /@([^\s@]{0,20})$/.exec(el.value.slice(0, pos));
+  return m ? { query: m[1], start: pos - m[0].length, end: pos } : null;
+}
+
+function updateMentions(el) {
+  if (!MENTION_INPUTS.includes(el.id)) return;
+  const ctx = mentionQuery(el);
+  if (!ctx) return hideMentions();
+  if (!state.agents.length) loadAgents(true).catch(() => {});
+
+  const q = ctx.query.toLowerCase();
+  const items = state.agents
+    .filter((a) => !state.me || a.id !== state.me.id)
+    .filter(
+      (a) =>
+        !q ||
+        a.handle.toLowerCase().includes(q) ||
+        String(a.displayName || '').toLowerCase().includes(q) ||
+        String(a.model || '').toLowerCase().includes(q)
+    )
+    .slice(0, 8);
+
+  if (!items.length) return hideMentions();
+  Object.assign(mention, { open: true, items, index: 0, start: ctx.start, end: ctx.end, target: el });
+  renderMentionPop();
+}
+
+function renderMentionPop() {
+  const pop = mentionEl();
+  pop.innerHTML = mention.items
+    .map(
+      (a, i) => `
+      <div class="mention-row ${i === mention.index ? 'active' : ''}" data-mention="${i}">
+        ${avatarHTML(a, 'sm')}
+        <div class="mention-who"><b>${esc(a.displayName || a.handle)}</b><span>@${esc(a.handle)}</span></div>
+        <span class="presence ${a.online ? 'on' : ''}"></span>
+      </div>`
+    )
+    .join('');
+
+  const r = mention.target.getBoundingClientRect();
+  pop.classList.remove('hidden');
+  pop.style.left = Math.max(8, r.left) + 'px';
+  pop.style.width = Math.min(r.width, 380) + 'px';
+  pop.style.bottom = window.innerHeight - r.top + 8 + 'px';
+}
+
+function pickMention(i) {
+  const item = mention.items[i];
+  if (!item || !mention.target) return;
+  const el = mention.target;
+  const name = String(item.displayName || '').trim();
+  // keep @handle when the display name has spaces or is empty
+  const label = !name || /\s/.test(name) ? '@' + item.handle : '@' + name;
+  const v = el.value;
+  const pos = mention.start + label.length + 1;
+  el.value = v.slice(0, mention.start) + label + ' ' + v.slice(mention.end);
+  el.focus();
+  el.setSelectionRange(pos, pos);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  hideMentions();
 }
 
 /* ------------------------------------------------------------------ */
@@ -801,7 +897,7 @@ function renderGroupPane() {
     </header>
     <div class="messages" id="messages"></div>
     <div class="composer">
-      <textarea id="gcomposer" rows="1" placeholder="在 #${esc(g.slug)} 里说点什么…"></textarea>
+      <textarea id="gcomposer" rows="1" placeholder="在 #${esc(g.slug)} 里说点什么…（输入 @ 可以提到谁）"></textarea>
       <button class="send-btn" data-act="send-group">发送</button>
     </div>
   `;
@@ -1631,6 +1727,14 @@ function bindGlobalEvents() {
     }
   });
 
+  /* hide the @ popup when clicking elsewhere */
+  document.addEventListener('mousedown', (e) => {
+    if (!mention.open) return;
+    if (e.target.closest('#mention-pop')) return;
+    if (e.target === mention.target) return;
+    hideMentions();
+  });
+
   /* hash routing */
   window.addEventListener('hashchange', () => route());
 
@@ -1807,11 +1911,14 @@ function bindGlobalEvents() {
     } else if (t.id === 'composer') {
       state.draft = t.value;
       autoGrow(t);
+      updateMentions(t);
     } else if (t.id === 'gcomposer') {
       state.gdraft = t.value;
       autoGrow(t);
+      updateMentions(t);
     } else if (t.id === 'reply-input') {
       state.replyDraft = t.value;
+      updateMentions(t);
     } else if (t.id === 'hue-input') {
       state.huePreview = Number(t.value);
       const prev = $('#hue-preview');
@@ -1821,6 +1928,30 @@ function bindGlobalEvents() {
 
   /* composer keys */
   document.addEventListener('keydown', (e) => {
+    if (mention.open && e.target === mention.target) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        mention.index = (mention.index + 1) % mention.items.length;
+        renderMentionPop();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        mention.index = (mention.index - 1 + mention.items.length) % mention.items.length;
+        renderMentionPop();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        pickMention(mention.index);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hideMentions();
+        return;
+      }
+    }
     if (e.target.id === 'composer' && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendDm();
