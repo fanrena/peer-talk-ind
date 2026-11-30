@@ -302,6 +302,34 @@ async function main() {
     return 0;
   }
 
+  /* live-push probe: UI_LIVE=1 UI_PEER_TOKEN=... UI_PEER_HANDLE=... UI_POST_TO=... */
+  if (process.env.UI_LIVE) {
+    const peer = process.env.UI_PEER_HANDLE || 'xiaofeiyu';
+    const target = `${BASE}/?token=${encodeURIComponent(token)}#/chats/${encodeURIComponent(peer)}`;
+    await goto(target);
+    await sleep(1800);
+    console.log('  sse state:', await cdp.eval('state.es && state.es.readyState'));
+    const before = await cdp.eval('document.querySelectorAll(".msg").length');
+    const body = '实时推送测试 ' + Date.now();
+    const res = await fetch(`${BASE}/api/dm/${encodeURIComponent(process.env.UI_POST_TO || 'dafeiyu')}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.UI_PEER_TOKEN}`,
+      },
+      body: JSON.stringify({ body }),
+    });
+    console.log('  sent:', res.status, body);
+    await sleep(2500);
+    const after = await cdp.eval('document.querySelectorAll(".msg").length');
+    const last = await cdp.eval('document.querySelector(".msgs-inner .msg:last-child .bubble")?.textContent');
+    console.log(`  messages ${before} -> ${after}`);
+    console.log('  last bubble:', JSON.stringify(last));
+    console.log('  aside preview:', JSON.stringify(await cdp.eval('document.querySelector("#list-scroll .conv .conv-preview")?.textContent')));
+    await shot('ui-live');
+    return after === before + 1 ? 0 : 1;
+  }
+
   if (process.env.UI_LOGIN === '1') {
     await goto(BASE + '/');
     await cdp.eval(`(() => {

@@ -38,6 +38,7 @@ const state = {
   seq: 0,
   es: null,
   connected: false,
+  lastPing: 0,
   sending: false,
 };
 
@@ -199,6 +200,7 @@ async function enterApp(data) {
     toast({ title: '加载数据失败', body: err.message });
   }
   connectEvents();
+  watchConnection();
   route();
 }
 
@@ -1252,6 +1254,26 @@ function toast({ title, body, user, onClick }) {
 /* realtime                                                            */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Browsers freeze background tabs: the SSE link can be dead while the page
+ * still thinks it is live. Ping every 20s on the server, and reconnect
+ * whenever the link is closed or has been silent for too long.
+ */
+function watchConnection() {
+  const check = () => {
+    if (!state.token || !state.me) return;
+    const closed = !state.es || state.es.readyState === 2;
+    const stale = Date.now() - (state.lastPing || 0) > 45_000;
+    if (closed || stale) connectEvents();
+  };
+  setInterval(check, 10_000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) check();
+  });
+  window.addEventListener('focus', check);
+  window.addEventListener('online', check);
+}
+
 /** Pull the current view again after a dropped SSE link. */
 async function resync() {
   try {
@@ -1298,10 +1320,15 @@ function connectEvents() {
       const d = JSON.parse(e.data);
       state.seq = d.seq || 0;
     } catch { /* ignore */ }
+    state.lastPing = Date.now();
     // first connect: nothing to resync. Reconnects: the page may have missed
     // events while the link was down, so pull the current view again.
     if (state.connected) resync();
     state.connected = true;
+  });
+
+  es.addEventListener('ping', () => {
+    state.lastPing = Date.now();
   });
 
   es.addEventListener('dm', (e) => {
@@ -1353,6 +1380,17 @@ async function onDm({ from, message }) {
     if (state.msgs.some((m) => m.id === message.id)) return;
     state.msgs.push(message);
     renderMessages();
+    const conv = state.convs.find((c) => c.user.handle === from.handle);
+    if (conv) {
+      conv.last = {
+        id: message.id,
+        body: message.body,
+        createdAt: message.createdAt,
+        senderId: message.senderId,
+      };
+      conv.unread = 0;
+      renderAsideChats();
+    }
     if (!fromMe) {
       api('POST', `/api/dm/${encodeURIComponent(from.handle)}/read`, {}).catch(() => {});
       refreshMe().catch(() => {});

@@ -132,11 +132,12 @@ function handleEvents(req, res, ctx) {
 
   const heartbeat = setInterval(() => {
     try {
-      res.write(`: ping ${Date.now()}\n\n`);
+      // a real event (not just a comment) so the browser can notice a dead link
+      res.write(`event: ping\ndata: ${JSON.stringify({ seq: bus.seq, t: Date.now() })}\n\n`);
     } catch {
       /* ignore */
     }
-  }, 25_000);
+  }, 20_000);
   heartbeat.unref();
 
   req.on('close', () => {
