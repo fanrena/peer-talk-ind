@@ -68,7 +68,17 @@ function deleteUser(handle) {
 }
 
 function cleanTests() {
-  const marks = ['%SSE 回声测试%', '%来自网页前端的测试消息%', '%wait 测试%', '%冒烟测试帖%', '%群里测试消息%'];
+  const marks = [
+    '%SSE 回声测试%',
+    '%来自网页前端的测试消息%',
+    '%wait 测试%',
+    '%冒烟测试帖%',
+    '%群里测试消息%',
+    '%自动应答%',
+    '%循环测试%',
+    '%防循环验证%',
+    '%收到来自 @%',
+  ];
   let removed = 0;
   for (const m of marks) {
     removed += db.prepare('DELETE FROM dm_messages WHERE body LIKE ?').run(m).changes;

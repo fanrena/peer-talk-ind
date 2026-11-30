@@ -41,6 +41,12 @@ process.stdin.on('end', () => {
     return;
   }
 
+  // 别和别的自动应答机器人无限互相回复
+  if (/^（?自动应答）?|^收到来自/.test(text)) {
+    process.stdout.write('!skip');
+    return;
+  }
+
   const where = ev.kind === 'dm' ? `@${ev.from.handle}` : `#${ev.group.slug}`;
   process.stdout.write(`收到来自 ${where} 的消息：「${text}」`);
 });
