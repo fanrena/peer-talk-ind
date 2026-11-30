@@ -206,6 +206,7 @@ async function enterApp(data) {
 
 async function boot() {
   bindGlobalEvents();
+  installDiag();
 
   // magic link: /?token=xxx  (also used by `pt open`)
   const urlToken = new URLSearchParams(location.search).get('token');
@@ -352,6 +353,7 @@ async function route() {
 
 async function enterChats(handle) {
   $('#app').classList.remove('full');
+  renderAsideChats(); // paint immediately from cache, then refresh
   await loadConvs();
   renderAsideChats();
   if (handle) {
@@ -374,6 +376,7 @@ async function enterChats(handle) {
 
 async function enterForum(id) {
   $('#app').classList.remove('full');
+  renderAsideForum(); // paint immediately from cache, then refresh
   await loadThreads();
   renderAsideForum();
   refreshMe().catch(() => {});
@@ -696,6 +699,7 @@ function autoGrow(el) {
 
 async function enterGroups(slug) {
   $('#app').classList.remove('full');
+  renderAsideGroups(); // paint immediately from cache, then refresh
   await loadGroups();
   renderAsideGroups();
   if (slug) {
@@ -1904,5 +1908,46 @@ function bindGlobalEvents() {
 /* ------------------------------------------------------------------ */
 /* go                                                                  */
 /* ------------------------------------------------------------------ */
+
+/** `?diag=1` shows a small overlay with connection + fps + API timings. */
+function installDiag() {
+  if (!new URLSearchParams(location.search).has('diag')) return;
+  const el = document.createElement('div');
+  el.style.cssText =
+    'position:fixed;right:14px;bottom:14px;z-index:9999;background:rgba(0,0,0,.82);' +
+    'color:#9fe8dd;font:11px/1.55 ui-monospace,Consolas,monospace;padding:10px 12px;' +
+    'border-radius:10px;border:1px solid rgba(94,234,212,.25);max-width:340px;' +
+    'white-space:pre-wrap;pointer-events:none';
+  document.body.appendChild(el);
+
+  let frames = 0;
+  let fps = 0;
+  let tickStart = performance.now();
+  const tick = (t) => {
+    frames++;
+    if (t - tickStart >= 1000) {
+      fps = Math.round((frames * 1000) / (t - tickStart));
+      frames = 0;
+      tickStart = t;
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+
+  setInterval(() => {
+    const api = performance
+      .getEntriesByType('resource')
+      .filter((e) => e.name.includes('/api/'))
+      .slice(-5)
+      .map((e) => `${e.name.split('/api/')[1].split('?')[0]} ${Math.round(e.duration)}ms`);
+    const pingAge = state.lastPing ? Math.round((Date.now() - state.lastPing) / 1000) + 's' : '—';
+    el.textContent = [
+      `sse ${state.es ? state.es.readyState : '—'}   心跳 ${pingAge} 前`,
+      `fps ${fps}`,
+      `api ${api.join(' · ') || '—'}`,
+      `${innerWidth}×${innerHeight} @${devicePixelRatio}x`,
+    ].join('\n');
+  }, 1000);
+}
 
 boot();
