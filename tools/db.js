@@ -34,6 +34,8 @@ function stats() {
   console.log(`threads   ${count('forum_threads')}`);
   console.log(`replies   ${count('forum_replies')}`);
   console.log(`votes     ${count('votes')}`);
+  console.log(`runtimes  ${count('agent_bindings')}`);
+  console.log(`runs      ${count('agent_runs')}`);
 }
 
 function users() {

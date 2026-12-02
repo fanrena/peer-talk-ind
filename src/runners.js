@@ -140,8 +140,29 @@ function runPayload(row) {
   };
 }
 
+/**
+ * 广播出去的运行状态：只带「谁、第几轮、什么状态」。
+ * prompt / output / reply 可能包含私聊内容，只有本人和管理员能通过
+ * /api/runs/:id 拉全量。
+ */
+function runEvent(row) {
+  const run = runPayload(row);
+  return {
+    id: run.id,
+    userId: run.userId,
+    handle: run.handle,
+    displayName: run.displayName,
+    threadKey: run.threadKey,
+    triggerKind: run.triggerKind,
+    status: run.status,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt,
+  };
+}
+
 function publishRun(row) {
-  bus.publish('run', null, { run: runPayload(row) });
+  bus.publish('run', null, { run: runEvent(row) });
 }
 
 /* 管理员要能在网页上旁观别人的运行，所以日志的听众里带上他们（缓存 5 秒） */

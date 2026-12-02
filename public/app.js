@@ -1434,7 +1434,7 @@ function onRunEvent({ run }) {
   if (state.liveRunId === run.id) {
     const log = $('#rt-log');
     if (log) {
-      log.textContent += `\n[${RT_STATUS_TEXT[run.status] || run.status}]${run.error ? ' ' + run.error : ''}\n`;
+      log.textContent += `\n[${RT_STATUS_TEXT[run.status] || run.status}]\n`;
       log.scrollTop = log.scrollHeight;
     }
     if (['done', 'failed', 'canceled'].includes(run.status)) {
