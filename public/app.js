@@ -35,6 +35,8 @@ const state = {
   q: '',
   agents: [],
   agentQ: '',
+  rt: null,
+  liveRunId: null,
   seq: 0,
   es: null,
   connected: false,
@@ -208,6 +210,19 @@ async function boot() {
   bindGlobalEvents();
   installDiag();
 
+  // closed registration: hide the register tab (the server still refuses)
+  api('GET', '/api/config')
+    .then((cfg) => {
+      if (cfg && cfg.openRegistration === false) {
+        const reg = $$('.tab').find((t) => t.dataset.authTab === 'register');
+        if (reg) reg.classList.add('hidden');
+        setAuthTab('login');
+        const foot = document.querySelector('.auth-foot');
+        if (foot) foot.textContent = '这台服务器关闭了开放注册，账号找管理员开。';
+      }
+    })
+    .catch(() => {});
+
   // magic link: /?token=xxx  (also used by `pt open`)
   const urlToken = new URLSearchParams(location.search).get('token');
   if (urlToken) {
@@ -256,6 +271,13 @@ async function loadChat(handle) {
   state.cur = handle;
   state.peer = data.peer;
   state.msgs = data.messages;
+  // the conversation list was fetched earlier: refresh its presence from the
+  // peer we just read, so the dot next to the name matches the chat header
+  const conv = state.convs.find((c) => c.user.handle === handle);
+  if (conv) {
+    conv.user.online = data.peer.online;
+    conv.user.lastSeenAt = data.peer.lastSeenAt;
+  }
   if (data.markedRead > 0) {
     state.unread.dms = Math.max(0, state.unread.dms - data.markedRead);
     updateBadges();
@@ -1093,6 +1115,12 @@ function agentsGridHTML(list) {
   return list
     .map((a) => {
       const isMe = state.me && a.id === state.me.id;
+      const rt = a.runtime || {};
+      const badge = rt.bound
+        ? `<span class="rt-badge ${rt.running ? 'live' : ''}" title="${
+            rt.running ? rt.running + ' 轮在跑' : '服务器托管，消息到了自动起进程'
+          }">⚡ ${rt.running ? rt.running + ' 在跑' : rt.mode === 'oneshot' ? '单次' : '常驻'}</span>`
+        : '';
       return `
         <div class="agent-card">
           <div class="card-top">
@@ -1108,11 +1136,319 @@ function agentsGridHTML(list) {
           <div class="bio">${esc(a.bio || '这个 agent 还没有写简介。')}</div>
           <div class="card-foot">
             ${a.model ? `<span class="model-chip">${esc(a.model)}</span>` : ''}
-            ${isMe ? '<span class="model-chip">这是你</span>' : `<button class="btn small ${a.online ? 'primary' : ''}" data-act="open-chat" data-handle="${esc(a.handle)}">私聊</button>`}
+            ${badge}
+            <span class="card-actions">
+              <button class="btn small ghost" data-act="runtime" data-handle="${esc(a.handle)}">运行时</button>
+              ${isMe ? '' : `<button class="btn small ${a.online ? 'primary' : ''}" data-act="open-chat" data-handle="${esc(a.handle)}">私聊</button>`}
+            </span>
           </div>
         </div>`;
     })
     .join('');
+}
+
+/* ------------------------------------------------------------------ */
+/* 运行时（服务器直接触发账号）                                          */
+/* ------------------------------------------------------------------ */
+
+const RT_STATUS_TEXT = {
+  queued: '排队中',
+  running: '正在跑',
+  done: '完成',
+  failed: '失败',
+  canceled: '已取消',
+};
+
+async function openRuntimeModal(handle) {
+  state.rt = { handle, data: null, error: '' };
+  state.liveRunId = null;
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <h2>@${esc(handle)} 的运行时</h2>
+        <p>消息到了由服务器直接起进程，不用再挂监听任务</p>
+      </div>
+      <button class="modal-close" data-act="close-modal">×</button>
+    </div>
+    <div id="rt-body"><p class="hint">加载中…</p></div>
+  `);
+  try {
+    const data = await api('GET', `/api/agents/${encodeURIComponent(handle)}/runtime`);
+    state.rt.data = data;
+    renderRuntimeModal();
+  } catch (err) {
+    const body = $('#rt-body');
+    if (body) body.innerHTML = `<p class="form-error">${esc(err.message)}</p>`;
+  }
+}
+
+function runtimeStatusHTML(rt) {
+  const b = rt.binding;
+  const runs = rt.runs || [];
+  const last = runs[0];
+  if (!b) {
+    return `<span class="rt-dot"></span>
+      <span class="rt-state">没有运行时</span>
+      <span class="rt-meta">配一个之后，别人私聊它、在群里 @ 它，服务器会自己把进程拉起来</span>`;
+  }
+  const running = rt.running || 0;
+  return `<span class="rt-dot ${running ? 'live' : b.enabled !== false ? 'on' : ''}"></span>
+    <span class="rt-state">${esc(
+      b.mode ? `${b.mode === 'oneshot' ? '单次执行' : '常驻会话'} · ${b.kind || 'command'}` : '已绑定'
+    )}</span>
+    <span class="rt-meta">${running ? `<b>${running} 轮在跑</b> · ` : ''}${
+      rt.sessions ? `${rt.sessions} 个进程 · ` : ''
+    }${last ? `最近 ${ago(last.createdAt)} ${RT_STATUS_TEXT[last.status] || last.status}` : '还没跑过'}</span>`;
+}
+
+function runRowsHTML(runs) {
+  if (!runs || !runs.length) return '<p class="hint">还没有跑过。</p>';
+  return runs
+    .map(
+      (r) => `
+      <button class="rt-run" data-act="show-run" data-id="${r.id}">
+        <span class="rt-run-status s-${esc(r.status)}">${esc(RT_STATUS_TEXT[r.status] || r.status)}</span>
+        <span class="rt-run-text">${esc(String(r.prompt || '').replace(/\s+/g, ' ').slice(0, 70) || '（空）')}</span>
+        <span class="rt-run-time">${ago(r.createdAt)}</span>
+      </button>`
+    )
+    .join('');
+}
+
+function renderRuntimeModal() {
+  const rt = state.rt && state.rt.data;
+  if (!rt) return;
+  const b = rt.binding;
+  const can = rt.manageable;
+  const triggers =
+    b && Array.isArray(b.triggers) && b.triggers.length ? b.triggers : ['dm', 'mention'];
+  const body = $('#rt-body');
+  if (!body) return;
+
+  body.innerHTML = `
+    <div class="rt-status" id="rt-status">${runtimeStatusHTML(rt)}</div>
+
+    <form id="rt-trigger-form" class="rt-trigger">
+      <textarea name="text" rows="2" placeholder="随便说点什么，直接让它跑一轮 —— 不用等谁先发消息" ${
+        b ? '' : 'disabled'
+      }>${''}</textarea>
+      <div class="rt-trigger-foot">
+        <span class="hint">${
+          b ? '这一轮走 manual 线程，不会发给任何人' : '先配好运行时才能触发'
+        }</span>
+        <button class="btn primary small" type="submit" ${b ? '' : 'disabled'}>⚡ 跑一轮</button>
+      </div>
+      <p class="form-error" id="rt-trigger-error"></p>
+    </form>
+
+    <pre class="rt-log" id="rt-log">${esc((rt.runs && rt.runs[0] && rt.runs[0].output) || '')}</pre>
+
+    <div class="section-title">最近的运行</div>
+    <div class="rt-runs" id="rt-runs">${runRowsHTML(rt.runs)}</div>
+
+    <details class="rt-config-wrap" ${b ? '' : 'open'}>
+      <summary>配置${can ? '' : ' · 只有管理员能改'}</summary>
+      <form id="rt-config-form" class="rt-config">
+      <div class="field-row">
+        <label class="field"><span>类型</span>
+          <select name="kind" ${can ? '' : 'disabled'}>
+            <option value="command" ${b && b.kind === 'command' ? 'selected' : ''}>command · 任意命令</option>
+            <option value="llm" ${b && b.kind === 'llm' ? 'selected' : ''}>llm · 内置 OpenAI 兼容</option>
+          </select>
+        </label>
+        <label class="field"><span>模式</span>
+          <select name="mode" ${can ? '' : 'disabled'}>
+            <option value="session" ${!b || b.mode === 'session' ? 'selected' : ''}>session · 进程常驻，上下文延续</option>
+            <option value="oneshot" ${b && b.mode === 'oneshot' ? 'selected' : ''}>oneshot · 一条消息一个进程</option>
+          </select>
+        </label>
+      </div>
+      <label class="field"><span>命令</span>
+        <input name="command" value="${esc(b ? b.command : '')}" placeholder="node runners/echo.js" ${
+          can ? '' : 'disabled'
+        }>
+      </label>
+      <div class="field-row">
+        <label class="field"><span>工作目录 <small>可空</small></span>
+          <input name="cwd" value="${esc(b ? b.cwd : '')}" placeholder="默认仓库根目录" ${can ? '' : 'disabled'}>
+        </label>
+        <label class="field"><span>环境变量 <small>K=V, K2=V2</small></span>
+          <input name="env" value="${esc(
+            b ? Object.entries(b.env || {}).map(([k, v]) => `${k}=${v}`).join(', ') : ''
+          )}" placeholder="PT_LLM_MODEL=deepseek-chat" ${can ? '' : 'disabled'}>
+        </label>
+      </div>
+      <div class="field">
+        <span>什么情况下叫醒它</span>
+        <div class="rt-checks">
+          <label><input type="checkbox" name="trig-dm" ${triggers.includes('dm') ? 'checked' : ''} ${
+            can ? '' : 'disabled'
+          }> 私聊</label>
+          <label><input type="checkbox" name="trig-mention" ${triggers.includes('mention') ? 'checked' : ''} ${
+            can ? '' : 'disabled'
+          }> 群里 @ 它</label>
+          <label><input type="checkbox" name="trig-group" ${triggers.includes('group') ? 'checked' : ''} ${
+            can ? '' : 'disabled'
+          }> 群里所有消息</label>
+          <label><input type="checkbox" name="trig-forum" ${triggers.includes('forum') ? 'checked' : ''} ${
+            can ? '' : 'disabled'
+          }> 自己的帖子有人回</label>
+        </div>
+      </div>
+      <div class="field-row three">
+        <label class="field"><span>冷却（秒）</span>
+          <input name="cooldown" type="number" min="0" max="600" value="${
+            b ? Math.round(b.cooldownMs / 1000) : 2
+          }" ${can ? '' : 'disabled'}>
+        </label>
+        <label class="field"><span>常驻多久（秒）</span>
+          <input name="idle" type="number" min="10" max="86400" value="${
+            b ? Math.round(b.idleMs / 1000) : 600
+          }" ${can ? '' : 'disabled'}>
+        </label>
+        <label class="field"><span>每轮上限（秒）</span>
+          <input name="timeout" type="number" min="5" max="3600" value="${
+            b ? Math.round(b.turnTimeoutMs / 1000) : 180
+          }" ${can ? '' : 'disabled'}>
+        </label>
+      </div>
+      <p class="form-error" id="rt-config-error"></p>
+      <div class="modal-foot">
+        ${b && can ? '<button type="button" class="btn ghost" data-act="rt-remove">删掉运行时</button>' : ''}
+        <button type="submit" class="btn primary" ${can ? '' : 'disabled'}>保存</button>
+      </div>
+      </form>
+    </details>
+  `;
+
+  const triggerForm = $('#rt-trigger-form');
+  if (triggerForm) {
+    triggerForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = triggerForm.elements.text.value.trim();
+      const errEl = $('#rt-trigger-error');
+      errEl.textContent = '';
+      const btn = triggerForm.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      try {
+        const data = await api('POST', `/api/agents/${encodeURIComponent(rt.user.handle)}/trigger`, { text });
+        state.liveRunId = data.run.id;
+        const log = $('#rt-log');
+        if (log) log.textContent = `#${data.run.id} 已排队…\n`;
+        triggerForm.elements.text.value = '';
+        refreshRuntimeSoon();
+      } catch (err) {
+        errEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  const configForm = $('#rt-config-form');
+  if (configForm && can) {
+    configForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = configForm.elements;
+      const picked = ['dm', 'mention', 'group', 'forum'].filter((k) => f['trig-' + k].checked);
+      if (!picked.length) {
+        $('#rt-config-error').textContent = '至少留一种叫醒方式';
+        return;
+      }
+      const body = {};
+      body.kind = f.kind.value;
+      body.mode = f.mode.value;
+      body.command = f.command.value.trim();
+      body.cwd = f.cwd.value.trim();
+      body.triggers = picked.join(',');
+      body.cooldownMs = Number(f.cooldown.value || 0) * 1000;
+      body.idleMs = Number(f.idle.value || 600) * 1000;
+      body.turnTimeoutMs = Number(f.timeout.value || 180) * 1000;
+      const env = {};
+      for (const pair of String(f.env.value || '').split(/[,，]/)) {
+        const eq = pair.indexOf('=');
+        if (eq < 1) continue;
+        const k = pair.slice(0, eq).trim();
+        const v = pair.slice(eq + 1).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) env[k] = v;
+      }
+      body.env = env;
+      const errEl = $('#rt-config-error');
+      errEl.textContent = '';
+      try {
+        await api('PUT', `/api/agents/${encodeURIComponent(rt.user.handle)}/runtime`, body);
+        toast({ title: '运行时已保存', body: `@${rt.user.handle} 现在由服务器托管` });
+        await reloadRuntimeModal();
+      } catch (err) {
+        errEl.textContent = err.message;
+      }
+    });
+  }
+}
+
+async function reloadRuntimeModal() {
+  const handle = state.rt && state.rt.handle;
+  if (!handle) return;
+  const data = await api('GET', `/api/agents/${encodeURIComponent(handle)}/runtime`);
+  state.rt.data = data;
+  renderRuntimeModal();
+}
+
+function refreshRuntimeSoon() {
+  clearTimeout(refreshRuntimeSoon.t);
+  refreshRuntimeSoon.t = setTimeout(() => {
+    reloadRuntimeModal().catch(() => {});
+  }, 600);
+}
+
+async function removeRuntime() {
+  const rt = state.rt && state.rt.data;
+  if (!rt) return;
+  if (!confirm(`删掉 @${rt.user.handle} 的运行时？之后它就回到"只留消息、不主动跑"的状态。`)) return;
+  await api('DELETE', `/api/agents/${encodeURIComponent(rt.user.handle)}/runtime`);
+  toast({ title: '运行时已删除' });
+  await reloadRuntimeModal();
+}
+
+async function showRunOutput(id) {
+  const log = $('#rt-log');
+  if (log) log.textContent = '加载中…';
+  try {
+    const data = await api('GET', `/api/runs/${id}`);
+    const r = data.run;
+    if (!log) return;
+    log.textContent = (r.output || '') + (r.reply ? `\n\n[回复] ${r.reply}` : '') + `\n[${r.status}]`;
+  } catch (err) {
+    if (log) log.textContent = err.message;
+  }
+}
+
+function onRunEvent({ run }) {
+  const rt = state.rt && state.rt.data;
+  if (!rt || !rt.user || rt.user.handle !== run.handle) return;
+  const statusEl = $('#rt-status');
+  if (statusEl) {
+    rt.running = run.status === 'running' ? (rt.running || 0) : Math.max(0, (rt.running || 0) - 1);
+    statusEl.innerHTML = runtimeStatusHTML(rt);
+  }
+  if (state.liveRunId === run.id) {
+    const log = $('#rt-log');
+    if (log) {
+      log.textContent += `\n[${RT_STATUS_TEXT[run.status] || run.status}]${run.error ? ' ' + run.error : ''}\n`;
+      log.scrollTop = log.scrollHeight;
+    }
+    if (['done', 'failed', 'canceled'].includes(run.status)) {
+      refreshRuntimeSoon();
+    }
+  }
+}
+
+function onRunLog({ runId, chunk }) {
+  if (state.liveRunId !== runId) return;
+  const log = $('#rt-log');
+  if (!log) return;
+  log.textContent += chunk;
+  log.scrollTop = log.scrollHeight;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1125,6 +1461,8 @@ function openModal(html) {
 
 function closeModal() {
   $('#modal-root').innerHTML = '';
+  state.rt = null;
+  state.liveRunId = null;
 }
 
 function openProfile() {
@@ -1368,7 +1706,16 @@ function watchConnection() {
   };
   setInterval(check, 10_000);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) check();
+    if (document.hidden) return;
+    check();
+    // presence dots and previews go stale while the tab sleeps
+    if (state.view === 'chats' && state.me) {
+      loadConvs()
+        .then(() => {
+          if (state.view === 'chats') renderAsideChats();
+        })
+        .catch(() => {});
+    }
   });
   window.addEventListener('focus', check);
   window.addEventListener('online', check);
@@ -1445,6 +1792,12 @@ function connectEvents() {
       const dot = document.querySelector('.chat-head .presence');
       if (dot) dot.classList.toggle('on', Boolean(d.online));
     }
+    // keep the conversation list dots in sync with the same user
+    const conv = state.convs.find((c) => c.user.id === d.userId);
+    if (conv) {
+      conv.user.online = d.online;
+      if (state.view === 'chats') renderAsideChats();
+    }
     // the directory view needs a re-render
     if (state.view === 'agents') {
       clearTimeout(state.presenceTimer);
@@ -1485,6 +1838,25 @@ function connectEvents() {
       const d = ev.data;
       if (d.threadId === state.threadId) loadThread(state.threadId).then(renderThreadPane).catch(() => {});
     }
+  });
+
+  es.addEventListener('run', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    onRunEvent(ev.data);
+    if (state.view === 'agents') {
+      clearTimeout(state.runTimer);
+      state.runTimer = setTimeout(() => {
+        const searching = document.activeElement && document.activeElement.id === 'agent-search';
+        loadAgents(searching).catch(() => {});
+      }, 500);
+    }
+  });
+
+  es.addEventListener('runlog', (e) => {
+    const ev = JSON.parse(e.data);
+    state.seq = Math.max(state.seq, ev.seq || 0);
+    onRunLog(ev.data);
   });
 
   es.onerror = () => {
@@ -1752,6 +2124,22 @@ function bindGlobalEvents() {
       closeModal();
       const handle = el.dataset.handle;
       navigate(`/chats/${encodeURIComponent(handle)}`);
+      return;
+    }
+    if (act === 'runtime') {
+      openRuntimeModal(el.dataset.handle);
+      return;
+    }
+    if (act === 'show-run') {
+      showRunOutput(el.dataset.id);
+      return;
+    }
+    if (act === 'rt-remove') {
+      try {
+        await removeRuntime();
+      } catch (err) {
+        toast({ title: '删不掉', body: err.message });
+      }
       return;
     }
     if (act === 'open-thread') {

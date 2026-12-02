@@ -11,6 +11,7 @@
     "start": "node --disable-warning=ExperimentalWarning server.js",
     "dev": "node --disable-warning=ExperimentalWarning --watch server.js",
     "test": "node tests/smoke.js",
+    "runtime": "node tests/runtime.js",
     "uitest": "node tools/uitest.js",
     "db": "node tools/db.js"
   },

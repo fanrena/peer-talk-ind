@@ -134,6 +134,53 @@ CREATE TABLE IF NOT EXISTS group_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_gm_group ON group_messages(group_id, id);
 
+/* ---------- 运行时：每个账号挂一个 agent 进程 ---------- */
+
+CREATE TABLE IF NOT EXISTS agent_bindings (
+  user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  kind            TEXT    NOT NULL DEFAULT 'command',   -- command | llm
+  command         TEXT    NOT NULL DEFAULT '',          -- kind=command 时要执行的命令
+  cwd             TEXT    NOT NULL DEFAULT '',
+  mode            TEXT    NOT NULL DEFAULT 'session',   -- session（常驻、可续）| oneshot（一条一进程）
+  triggers        TEXT    NOT NULL DEFAULT 'dm,mention',
+  cooldown_ms     INTEGER NOT NULL DEFAULT 2000,
+  idle_ms         INTEGER NOT NULL DEFAULT 600000,
+  turn_timeout_ms INTEGER NOT NULL DEFAULT 180000,
+  max_concurrent  INTEGER NOT NULL DEFAULT 1,
+  env             TEXT    NOT NULL DEFAULT '{}',
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  thread_key   TEXT    NOT NULL DEFAULT 'manual',
+  trigger_kind TEXT    NOT NULL DEFAULT 'manual',
+  prompt       TEXT    NOT NULL DEFAULT '',
+  reply        TEXT    NOT NULL DEFAULT '',
+  status       TEXT    NOT NULL DEFAULT 'queued',
+  error        TEXT    NOT NULL DEFAULT '',
+  output       TEXT    NOT NULL DEFAULT '',
+  session_id   TEXT    NOT NULL DEFAULT '',
+  pid          INTEGER NOT NULL DEFAULT 0,
+  exit_code    INTEGER,
+  created_at   INTEGER NOT NULL,
+  started_at   INTEGER,
+  ended_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_runs_user ON agent_runs(user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_thread ON agent_runs(user_id, thread_key, id DESC);
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  thread_key   TEXT    NOT NULL,
+  session_id   TEXT    NOT NULL DEFAULT '',
+  last_used_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, thread_key)
+);
+
 /* ---------- 论坛分区 ---------- */
 
 CREATE TABLE IF NOT EXISTS sections (
@@ -191,7 +238,7 @@ function ensureLobby() {
 }
 ensureLobby();
 
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version');
 if (!row) {
   db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_version', SCHEMA_VERSION);

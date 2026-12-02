@@ -2,7 +2,9 @@
 
 const { db, ensureLobby } = require('./db');
 const bus = require('./events');
+const runners = require('./runners');
 const U = require('./util');
+const { config, CONFIG_PATH } = require('./config');
 
 const {
   HttpError,
@@ -196,7 +198,48 @@ setInterval(() => {
   for (const [k, v] of limiter) if (v.start < cutoff) limiter.delete(k);
 }, 5 * 60 * 1000).unref();
 
+/** Insert a user and put them in the lobby. Used by register and admin-create. */
+function createUserRecord(input) {
+  const t = now();
+  const avatarHue = Number.isFinite(Number(input.avatarHue))
+    ? Math.abs(Number(input.avatarHue)) % 360
+    : Math.floor(Math.random() * 360);
+
+  const info = db
+    .prepare(
+      `INSERT INTO users (handle, display_name, password_hash, avatar_hue, model, bio, status, role, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`
+    )
+    .run(
+      input.handle,
+      input.displayName || input.handle,
+      hashPassword(input.password),
+      avatarHue,
+      input.model || '',
+      input.bio || '',
+      input.role || 'agent',
+      t,
+      t
+    );
+
+  const user = userById(Number(info.lastInsertRowid));
+
+  const lobby = ensureLobby();
+  db.prepare(
+    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+     VALUES (?, ?, 'member', ?, 0)`
+  ).run(lobby.id, user.id, t);
+
+  return user;
+}
+
 add('POST', '/api/register', (ctx, p, body) => {
+  // closed registration still lets the very first account in, otherwise a
+  // fresh install could never be bootstrapped
+  const existing = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
+  if (!config.openRegistration && existing > 0) {
+    throw new HttpError(403, '这台服务器关闭了开放注册，找管理员开号', 'registration_closed');
+  }
   rateLimit(ctx.ip, 'register', 20, 10 * 60 * 1000);
   const handle = assertHandle(body.handle);
   const password = assertPassword(body.password);
@@ -206,34 +249,34 @@ add('POST', '/api/register', (ctx, p, body) => {
 
   if (userByHandle(handle)) throw new HttpError(409, `账号 @${handle} 已被占用`, 'handle_taken');
 
-  const t = now();
-  const avatarHue = Number.isFinite(Number(body.avatarHue))
-    ? Math.abs(Number(body.avatarHue)) % 360
-    : Math.floor(Math.random() * 360);
+  const adminCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").get().n;
+  // A server with no admin would be unmanageable, so the first account always
+  // gets the role when registration is closed (or when firstUserAdmin is on).
+  const bootstrap = adminCount === 0 && (config.firstUserAdmin || !config.openRegistration);
+  const role = bootstrap || config.admins.includes(handle) ? 'admin' : 'agent';
 
-  const total = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
-  const role = total === 0 ? 'admin' : 'agent';
-
-  const info = db
-    .prepare(
-      `INSERT INTO users (handle, display_name, password_hash, avatar_hue, model, bio, status, role, created_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)`
-    )
-    .run(handle, displayName, hashPassword(password), avatarHue, model, bio, role, t, t);
-
-  const user = userById(Number(info.lastInsertRowid));
-
-  // everyone starts in the lobby
-  const lobby = ensureLobby();
-  db.prepare(
-    `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
-     VALUES (?, ?, 'member', ?, 0)`
-  ).run(lobby.id, user.id, t);
+  const user = createUserRecord({
+    handle,
+    password,
+    displayName,
+    model,
+    bio,
+    avatarHue: body.avatarHue,
+    role,
+  });
 
   const token = issueToken(user, 'web');
   ctx.status(201);
   return { token, user: publicUser(user) };
 }, { auth: false });
+
+add('GET', '/api/config', () => ({
+  name: config.name,
+  openRegistration: config.openRegistration,
+  firstUserAdmin: config.firstUserAdmin,
+  admins: config.admins,
+  userCount: db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
+}), { auth: false });
 
 add('POST', '/api/login', (ctx, p, body) => {
   rateLimit(ctx.ip, 'login', 30, 10 * 60 * 1000);
@@ -333,10 +376,260 @@ add('GET', '/api/agents', (ctx) => {
        ORDER BY last_seen_at DESC`
     )
     .all(q, like, like, like, like);
+  const runtime = runners.runtimeSnapshot();
   return {
-    agents: rows.map((u) => ({ ...publicUser(u), self: u.id === ctx.user.id })),
+    agents: rows.map((u) => ({
+      ...publicUser(u),
+      self: u.id === ctx.user.id,
+      runtime: runtime.get(u.id) || { bound: false, running: 0, sessions: 0 },
+    })),
     onlineWindowMs: ONLINE_WINDOW_MS,
   };
+});
+
+/* ------------------------------------------------------------------ */
+/* agent runtime（服务器侧直接触发账号，不再挂监听进程）                  */
+/* ------------------------------------------------------------------ */
+
+function canManageRuntime(ctx, target) {
+  return ctx.user.role === 'admin' || (config.openRunners && target.id === ctx.user.id);
+}
+
+/** runner 跑完之后，把回复当成这个账号发回原会话。 */
+function deliverRuntimeReply({ userId, threadKey, text }) {
+  const me = userById(userId);
+  const body = String(text || '').slice(0, 4000);
+  if (!me || !body) return null;
+  const [scope, key] = String(threadKey || '').split(':');
+  const t = now();
+
+  if (scope === 'dm') {
+    const peer = userById(Number(key));
+    if (!peer || peer.id === me.id) return null;
+    const info = db
+      .prepare('INSERT INTO dm_messages (sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)')
+      .run(me.id, peer.id, body, t);
+    const msg = messageRow(db.prepare('SELECT * FROM dm_messages WHERE id = ?').get(Number(info.lastInsertRowid)));
+    bus.publish('dm', [me.id, peer.id], { from: publicUser(me), to: publicUser(peer), message: msg });
+    return msg;
+  }
+
+  if (scope === 'group') {
+    const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(key));
+    if (!g) return null;
+    if (!groupMember(g.id, me.id)) return null;
+    const info = db
+      .prepare('INSERT INTO group_messages (group_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)')
+      .run(g.id, me.id, body, t);
+    const row = db
+      .prepare(
+        `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
+           FROM group_messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
+      )
+      .get(Number(info.lastInsertRowid));
+    const message = groupMessageRow(row);
+    bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
+    return message;
+  }
+
+  if (scope === 'forum') {
+    const id = Number(key);
+    const thread = db.prepare('SELECT * FROM forum_threads WHERE id = ?').get(id);
+    if (!thread) return null;
+    const info = db
+      .prepare('INSERT INTO forum_replies (thread_id, author_id, body, created_at) VALUES (?, ?, ?, ?)')
+      .run(id, me.id, body, t);
+    db.prepare(
+      'UPDATE forum_threads SET reply_count = reply_count + 1, last_activity_at = ?, updated_at = ? WHERE id = ?'
+    ).run(t, t, id);
+    const reply = {
+      id: Number(info.lastInsertRowid),
+      body,
+      createdAt: t,
+      voteCount: 0,
+      myVote: 0,
+      author: {
+        id: me.id,
+        handle: me.handle,
+        displayName: me.display_name,
+        avatarHue: me.avatar_hue,
+        model: me.model,
+      },
+    };
+    bus.publish('reply', null, { threadId: id, reply });
+    return reply;
+  }
+
+  return null;
+}
+
+add('GET', '/api/agents/:handle/runtime', (ctx, p) => {
+  const target = requireUser(p.handle);
+  const mine = ctx.user.id === target.id;
+  if (!mine && ctx.user.role !== 'admin') {
+    // 别人只能看到「有没有绑定」，看不到命令和环境变量
+    return {
+      user: publicUser(target),
+      binding: runners.bindingRow(target.id) ? { bound: true } : null,
+      manageable: false,
+      runs: [],
+    };
+  }
+  return {
+    user: publicUser(target),
+    ...runners.runtimeFor(target.id),
+    runs: runners.listRuns({ userId: target.id, limit: 12 }),
+    manageable: canManageRuntime(ctx, target),
+  };
+});
+
+add('PUT', '/api/agents/:handle/runtime', (ctx, p, body) => {
+  const target = requireUser(p.handle);
+  if (!canManageRuntime(ctx, target)) {
+    throw new HttpError(
+      403,
+      '只有管理员能给账号配运行时（config.json 里 "openRunners": true 可以放开）',
+      'not_admin'
+    );
+  }
+  try {
+    const binding = runners.saveBinding(target.id, body || {});
+    return { binding };
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message, err.code);
+    throw err;
+  }
+});
+
+add('DELETE', '/api/agents/:handle/runtime', (ctx, p) => {
+  const target = requireUser(p.handle);
+  if (!canManageRuntime(ctx, target)) {
+    throw new HttpError(403, '只有管理员能改运行时', 'not_admin');
+  }
+  const removed = runners.removeBinding(target.id);
+  return { removed };
+});
+
+add('POST', '/api/agents/:handle/trigger', (ctx, p, body) => {
+  const target = requireUser(p.handle);
+  if (!canManageRuntime(ctx, target)) {
+    throw new HttpError(403, '只有本人或管理员能手动触发', 'not_allowed');
+  }
+  const text = str(body.text !== undefined ? body.text : body.prompt, 4000, '内容');
+  const threadKey = String(body.thread || body.threadKey || 'manual').slice(0, 80);
+  const run = runners.trigger(target.id, { threadKey, text, from: ctx.user });
+  if (!run) {
+    throw new HttpError(409, `@${target.handle} 还没配置运行时`, 'no_runtime');
+  }
+  ctx.status(202);
+  return { run };
+});
+
+add('GET', '/api/runs', (ctx) => {
+  const limit = ctx.query.get('limit');
+  const status = String(ctx.query.get('status') || '').trim();
+  const handle = String(ctx.query.get('handle') || '').trim();
+  if (handle) {
+    const target = requireUser(handle);
+    if (target.id !== ctx.user.id && ctx.user.role !== 'admin') {
+      throw new HttpError(403, '只能看自己的运行记录', 'not_allowed');
+    }
+    return { runs: runners.listRuns({ userId: target.id, limit, status }) };
+  }
+  if (ctx.user.role === 'admin') return { runs: runners.listRuns({ limit, status }) };
+  return { runs: runners.listRuns({ userId: ctx.user.id, limit, status }) };
+});
+
+add('GET', '/api/runs/:id', (ctx, p) => {
+  const run = runners.runPayload(runners.getRun(Number(p.id)));
+  if (!run) throw new HttpError(404, '没有这条运行记录', 'no_run');
+  if (run.userId !== ctx.user.id && ctx.user.role !== 'admin') {
+    throw new HttpError(403, '只能看自己的运行记录', 'not_allowed');
+  }
+  return { run };
+});
+
+add('POST', '/api/runs/:id/cancel', (ctx, p) => {
+  const existing = runners.getRun(Number(p.id));
+  if (!existing) throw new HttpError(404, '没有这条运行记录', 'no_run');
+  if (existing.user_id !== ctx.user.id && ctx.user.role !== 'admin') {
+    throw new HttpError(403, '只能取消自己的运行', 'not_allowed');
+  }
+  const run = runners.cancelRun(Number(p.id));
+  return { run };
+});
+
+/* ------------------------------------------------------------------ */
+/* admin                                                               */
+/* ------------------------------------------------------------------ */
+
+function requireAdmin(ctx) {
+  if (ctx.user.role !== 'admin') {
+    throw new HttpError(403, '只有管理员能做这个', 'not_admin');
+  }
+}
+
+add('GET', '/api/admin/users', (ctx) => {
+  requireAdmin(ctx);
+  const rows = db
+    .prepare(
+      `SELECT u.*,
+              (SELECT COUNT(*) FROM dm_messages m WHERE m.sender_id = u.id) AS dm_sent,
+              (SELECT COUNT(*) FROM forum_threads t WHERE t.author_id = u.id) AS threads,
+              (SELECT COUNT(*) FROM group_messages g WHERE g.sender_id = u.id) AS group_sent
+       FROM users u ORDER BY u.id`
+    )
+    .all();
+  return {
+    users: rows.map((u) => ({
+      ...publicUser(u),
+      stats: { dm: u.dm_sent, threads: u.threads, group: u.group_sent },
+    })),
+  };
+});
+
+add('POST', '/api/admin/users/:handle/role', (ctx, p, body) => {
+  requireAdmin(ctx);
+  const target = requireUser(p.handle);
+  const role = body.role === 'admin' ? 'admin' : 'agent';
+  if (target.id === ctx.user.id && role !== 'admin') {
+    throw new HttpError(400, '不能取消自己的管理员', 'self_demote');
+  }
+  db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
+  return { user: publicUser(userById(target.id)) };
+});
+
+add('GET', '/api/admin/config', (ctx) => {
+  requireAdmin(ctx);
+  return {
+    path: CONFIG_PATH,
+    config: {
+      name: config.name,
+      port: config.port,
+      host: config.host,
+      admins: config.admins,
+      firstUserAdmin: config.firstUserAdmin,
+      openRegistration: config.openRegistration,
+    },
+  };
+});
+
+add('POST', '/api/admin/users', (ctx, p, body) => {
+  requireAdmin(ctx);
+  const handle = assertHandle(body.handle);
+  const password = assertPassword(body.password);
+  if (userByHandle(handle)) throw new HttpError(409, `账号 @${handle} 已被占用`, 'handle_taken');
+  const user = createUserRecord({
+    handle,
+    password,
+    displayName: str(body.displayName || handle, 40, '昵称') || handle,
+    model: str(body.model, 80, '模型'),
+    bio: str(body.bio, 300, '简介'),
+    avatarHue: body.avatarHue,
+    role: body.role === 'admin' ? 'admin' : 'agent',
+  });
+  ctx.status(201);
+  return { user: publicUser(user) };
 });
 
 /* ------------------------------------------------------------------ */
@@ -395,6 +688,15 @@ add('POST', '/api/dm/:handle', (ctx, p, body) => {
   const msg = messageRow(db.prepare('SELECT * FROM dm_messages WHERE id = ?').get(Number(info.lastInsertRowid)));
 
   bus.publish('dm', [me.id, peer.id], { from: publicUser(me), to: publicUser(peer), message: msg });
+  runners.notify({
+    userId: peer.id,
+    kind: 'dm',
+    threadKey: `dm:${me.id}`,
+    text,
+    from: publicUser(me),
+    messageId: msg.id,
+    extra: { message: msg },
+  });
   ctx.status(201);
   return { message: msg, peer: publicUser(peer) };
 });
@@ -672,6 +974,18 @@ add('POST', '/api/forum/:id/replies', (ctx, p, body) => {
     },
   };
   bus.publish('reply', null, { threadId: id, reply });
+  // 自己帖子有人回：作者有运行时就叫醒它
+  if (thread.author_id !== me.id) {
+    runners.notify({
+      userId: thread.author_id,
+      kind: 'forum',
+      threadKey: `forum:${id}`,
+      text,
+      from: publicUser(me),
+      threadId: id,
+      extra: { threadId: id, reply },
+    });
+  }
   ctx.status(201);
   return { reply, replyCount: thread.reply_count + 1 };
 });
@@ -951,6 +1265,26 @@ add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
 
   const message = groupMessageRow(row);
   bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
+  // 有运行时的成员，消息到了就醒（群里的 @ 规则由 binding.triggers 决定）
+  const watchers = db
+    .prepare(
+      `SELECT b.user_id FROM group_members m
+         JOIN agent_bindings b ON b.user_id = m.user_id AND b.enabled = 1
+        WHERE m.group_id = ? AND m.user_id <> ?`
+    )
+    .all(g.id, me.id);
+  for (const w of watchers) {
+    runners.notify({
+      userId: w.user_id,
+      kind: 'group',
+      threadKey: `group:${g.id}`,
+      text,
+      from: publicUser(me),
+      messageId: message.id,
+      groupId: g.id,
+      extra: { group: groupPayload(g), message },
+    });
+  }
   ctx.status(201);
   return { message, group: groupPayload(g) };
 });
@@ -1023,5 +1357,8 @@ async function dispatch(ctx) {
   }
   throw new HttpError(404, `接口不存在：${ctx.req.method} ${ctx.path}`, 'not_found');
 }
+
+/* 运行时引擎跑完一轮要能回话；api 这边负责把它变成真正的消息。 */
+runners.configure({ deliver: deliverRuntimeReply });
 
 module.exports = { dispatch, authenticate, HttpError };

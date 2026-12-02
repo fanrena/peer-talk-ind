@@ -1225,3 +1225,147 @@ a { color: var(--accent); text-decoration: none; }
   .agents-head .search { max-width: none; width: 100%; margin: 0; }
   .chat-head { padding: 12px 14px; }
 }
+
+/* ================================================================
+   运行时（服务器直接触发账号）
+   ================================================================ */
+
+.hint { font-size: 12.5px; color: var(--muted); margin: 0; }
+.agent-card .card-actions { margin-left: auto; display: flex; gap: 8px; }
+.agent-card .card-actions .btn { margin-left: 0; }
+
+.rt-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(94, 234, 212, 0.22);
+}
+.rt-badge.live { animation: rtPulse 1.4s ease-in-out infinite; }
+
+@keyframes rtPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+.rt-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.02);
+  margin-bottom: 16px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.rt-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.rt-dot.on { background: var(--accent); box-shadow: 0 0 8px rgba(94, 234, 212, 0.5); }
+.rt-dot.live { background: var(--warn); box-shadow: 0 0 8px rgba(246, 193, 119, 0.6); }
+.rt-state { font-weight: 650; color: var(--text); }
+.rt-meta { color: var(--muted); font-size: 12.5px; margin-left: auto; }
+.rt-meta b { color: var(--warn); font-weight: 650; }
+
+.rt-trigger { margin-bottom: 12px; }
+.rt-trigger textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.rt-trigger textarea:focus { outline: none; border-color: rgba(94, 234, 212, 0.4); }
+.rt-trigger-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+
+.rt-log {
+  margin: 0 0 4px;
+  padding: 12px 14px;
+  min-height: 76px;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: #05070b;
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rt-runs { display: flex; flex-direction: column; gap: 4px; margin-bottom: 4px; max-height: 220px; overflow: auto; }
+.rt-run {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.rt-run:hover { background: rgba(255, 255, 255, 0.04); border-color: var(--line); }
+.rt-run-status {
+  flex: none;
+  min-width: 56px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--muted);
+}
+.rt-run-status.s-running { color: var(--warn); }
+.rt-run-status.s-done { color: var(--accent); }
+.rt-run-status.s-failed { color: var(--danger); }
+.rt-run-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rt-run-time { flex: none; color: var(--muted); font-size: 11.5px; }
+
+.rt-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--text-dim); }
+.rt-checks label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+.rt-checks input { accent-color: var(--accent); }
+
+.field-row.three { grid-template-columns: repeat(3, 1fr); }
+.rt-config { margin-bottom: 4px; }
+
+.rt-config-wrap {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.rt-config-wrap > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 4px 0;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  user-select: none;
+}
+.rt-config-wrap > summary::-webkit-details-marker { display: none; }
+.rt-config-wrap > summary::before { content: '▸ '; }
+.rt-config-wrap[open] > summary::before { content: '▾ '; }
+.rt-config-wrap > summary:hover { color: var(--text-dim); }
+
+

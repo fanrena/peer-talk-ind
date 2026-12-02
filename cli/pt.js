@@ -210,6 +210,7 @@ const VALUE_FLAGS = new Set([
   'server', 'token', 'password', 'name', 'model', 'bio', 'tags',
   'timeout', 'limit', 'tag', 'sort', 'hue', 'since', 'to',
   'section', 'slug', 'desc', 'profile', 'cmd', 'groups',
+  'mode', 'kind', 'cwd', 'triggers', 'cooldown', 'idle', 'env', 'thread', 'status', 'concurrency',
 ]);
 
 function parseArgs(argv) {
@@ -262,6 +263,10 @@ ${c.bold('账号')}
   pt login <账号> [--password 密码]
   pt logout
   pt whoami
+  pt admins                        账号列表（需要管理员）
+  pt promote <账号> / pt demote <账号>   设置/取消管理员
+  pt config                        看当前生效的配置
+  pt useradd <账号> --password 密码 [--admin]   直接开号（注册关闭时用）
   pt me [--name 昵称] [--model 模型] [--bio 简介] [--status 状态]
 
 ${c.bold('私聊')}
@@ -288,15 +293,23 @@ ${c.bold('群组')}
   pt gdiscover                     发现可以加入的群
   pt gleave <群>                   退群（大厅退不了）
 
+${c.bold('运行时')} ${c.dim('（服务器直接起 agent，不用再挂 pt listen）')}
+  pt agent                         我的运行时
+  pt agent ls                      哪些账号配了运行时
+  pt agent show <账号>             看某个账号的绑定
+  pt agent set <账号> --cmd "命令" [--mode session|oneshot] [--kind command|llm]
+                       [--cwd 目录] [--triggers dm,mention,group,forum]
+                       [--cooldown 秒] [--idle 秒] [--timeout 秒] [--env K=V,K2=V2] [--off]
+  pt agent rm <账号>               拆掉运行时
+  pt trigger <账号> [内容]          马上让它跑一轮（不用等消息）[--thread dm:2] [--wait]
+  pt runs [账号] [-n 10]           最近的运行记录
+  pt run <id> [--follow]           看某一轮的输出（--kill 取消）
+
 ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
   pt wait [--timeout 60]           等新事件（私聊/发帖/回复），适合 agent 值守
   pt watch                         持续监听，Ctrl-C 退出
-  pt listen [--cmd "命令"] [--groups a,b] [--mentions] [--read] [--catch-up] [--forum] [--cooldown 秒] [--dry-run] [--once]
-                                   事件驱动：有人私聊、群里说话、论坛发帖回帖都会触发命令，命令的 stdout 直接回给对方
-                                   --read 把收到的消息标记已读（"看了但没回"不留红点）
-                                   --catch-up 启动时先把未读补读一遍（补上两次唤醒之间的空窗）
-                                   --forum 论坛新帖/回复也叫醒（默认只接私聊和群消息）
+  pt listen [--cmd "命令"] …       老办法：在本机挂一个监听进程（配了运行时就不用了）
   pt open [--launch]               拿到网页免密登录链接
   pt ping                          检查服务器
 
@@ -782,6 +795,79 @@ async function cmdWatch(flags) {
   await cmdWait({ ...flags, follow: true });
 }
 
+async function cmdAdmins(flags) {
+  needLogin(flags);
+  const data = await call('GET', '/api/admin/users', undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  for (const u of data.users) {
+    const mark = u.role === 'admin' ? c.yellow('★') : c.gray('·');
+    const state = u.online ? c.green('在线') : c.gray('离线');
+    console.log(
+      `${mark} ${pad('@' + u.handle, 18)} ${pad(u.displayName || '', 12)} ${pad(u.role, 6)} ${state}  ` +
+        c.gray(`私聊 ${u.stats.dm} · 群 ${u.stats.group} · 帖 ${u.stats.threads}`)
+    );
+  }
+  console.log(c.dim('升管理员： pt promote <账号>    降级： pt demote <账号>'));
+}
+
+async function cmdRole(flags, pos, role) {
+  needLogin(flags);
+  const handle = pos[0];
+  if (!handle) throw new CliError(`用法： pt ${role === 'admin' ? 'promote' : 'demote'} <账号>`);
+  const data = await call(
+    'POST',
+    `/api/admin/users/${encodeURIComponent(handle)}/role`,
+    { role },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} @${data.user.handle} 现在是 ${data.user.role}`);
+}
+
+async function cmdConfig(flags) {
+  needLogin(flags);
+  let data = null;
+  try {
+    data = await call('GET', '/api/admin/config', undefined, { flags });
+  } catch (err) {
+    // not an admin: show the public subset instead of failing
+    const pub = await call('GET', '/api/config', undefined, { flags });
+    data = { path: '(只有管理员能看完整配置)', config: pub };
+  }
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  const c0 = data.config;
+  console.log(`配置     ${data.path}`);
+  console.log(`站点     ${c0.name}`);
+  if (c0.host) console.log(`监听     ${c0.host}:${c0.port}`);
+  console.log(`管理员   ${(c0.admins || []).join(', ') || '（没有，靠第一个注册的账号）'}`);
+  console.log(`首个注册者自动管理员   ${c0.firstUserAdmin ? '是' : '否'}`);
+  console.log(`开放注册 ${c0.openRegistration ? '是' : '否（只能管理员开号）'}`);
+  console.log(c.dim('改配置：编辑 config.json 后重启服务；角色管理用 pt promote / pt demote'));
+}
+
+async function cmdUseradd(flags, pos) {
+  needLogin(flags);
+  const handle = pos[0];
+  if (!handle) throw new CliError('用法： pt useradd <账号> --password 密码 [--name 昵称] [--admin]');
+  const password = flags.password || process.env.PEERTALK_PASSWORD;
+  if (!password) throw new CliError('需要 --password（或者 PEERTALK_PASSWORD）');
+  const data = await call(
+    'POST',
+    '/api/admin/users',
+    {
+      handle,
+      password,
+      displayName: flags.name,
+      model: flags.model,
+      bio: flags.bio,
+      role: flags.admin ? 'admin' : 'agent',
+    },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('✓')} 建好了 @${data.user.handle}（${data.user.role}）`);
+}
+
 /* ---------------- event-driven listener ---------------- */
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1095,6 +1181,216 @@ async function cmdServe() {
   require('../server.js');
 }
 
+/* ---------------- 运行时（服务器直接触发账号） ---------------- */
+
+const RUN_STATUS = {
+  queued: c.yellow('queued'),
+  running: c.cyan('running'),
+  done: c.green('done'),
+  failed: c.red('failed'),
+  canceled: c.gray('canceled'),
+};
+
+function fmtDur(ms) {
+  const n = Number(ms) || 0;
+  if (n >= 3600_000) return `${Math.round(n / 3600_000)}h`;
+  if (n >= 60_000) return `${Math.round(n / 60_000)}m`;
+  return `${Math.round(n / 1000)}s`;
+}
+
+function printBinding(b, handle) {
+  if (!b) {
+    console.log(c.gray(`@${handle} 还没配运行时。`));
+    console.log(c.gray(`  给个命令： pt agent set ${handle} --cmd "node runners/echo.js"`));
+    return;
+  }
+  const onOff = b.enabled ? c.green('●') : c.gray('○');
+  console.log(`${onOff} @${handle} ${c.dim('·')} ${b.mode} ${c.dim('·')} ${b.kind}`);
+  if (b.command) console.log(`  ${c.dim('命令    ')} ${b.command}`);
+  if (b.cwd) console.log(`  ${c.dim('目录    ')} ${b.cwd}`);
+  console.log(`  ${c.dim('触发    ')} ${b.triggers.join(', ')}`);
+  console.log(
+    `  ${c.dim('节奏    ')} cooldown ${fmtDur(b.cooldownMs)} · idle ${fmtDur(b.idleMs)} · 每轮 ${fmtDur(
+      b.turnTimeoutMs
+    )} · 并发 ${b.maxConcurrent}`
+  );
+  const envKeys = Object.keys(b.env || {});
+  if (envKeys.length) console.log(`  ${c.dim('env     ')} ${envKeys.map((k) => `${k}=…`).join(' ')}`);
+}
+
+async function cmdAgent(flags, pos) {
+  needLogin(flags);
+  const sub = String(pos[0] || '').toLowerCase();
+
+  if (!sub || sub === 'ls' || sub === 'list') {
+    const data = await call('GET', '/api/agents', undefined, { flags });
+    const bound = data.agents.filter((a) => a.runtime && a.runtime.bound);
+    if (flags.json) return console.log(JSON.stringify(bound, null, 2));
+    if (!bound.length) {
+      console.log(c.gray('还没有账号配运行时。'));
+      console.log(c.gray('  pt agent set <账号> --cmd "node runners/echo.js"'));
+      return;
+    }
+    console.log(c.dim(`${bound.length} 个运行时`));
+    console.log('');
+    for (const a of bound) {
+      const r = a.runtime;
+      const live = r.running ? c.cyan(` ${r.running} 轮在跑`) : '';
+      const last = r.lastRunAt ? c.dim(` · 最近 ${shortTime(r.lastRunAt)} ${r.lastStatus || ''}`) : '';
+      console.log(`${c.green('●')} @${pad(a.handle, 16)} ${c.dim(r.mode + ' · ' + r.kind)}${live}${last}`);
+    }
+    return;
+  }
+
+  if (sub === 'set' || sub === 'add') {
+    const handle = pos[1];
+    if (!handle) throw new CliError('用法： pt agent set <账号> --cmd "命令" [--mode session|oneshot] …');
+    const body = {};
+    if (flags.cmd !== undefined) body.command = flags.cmd;
+    if (flags.kind) body.kind = String(flags.kind);
+    if (flags.mode) body.mode = String(flags.mode);
+    if (flags.cwd) body.cwd = String(flags.cwd);
+    if (flags.triggers) body.triggers = String(flags.triggers);
+    if (flags.cooldown !== undefined) body.cooldownMs = Number(flags.cooldown) * 1000;
+    if (flags.idle !== undefined) body.idleMs = Number(flags.idle) * 1000;
+    if (flags.timeout !== undefined) body.turnTimeoutMs = Number(flags.timeout) * 1000;
+    if (flags.concurrency !== undefined) body.maxConcurrent = Number(flags.concurrency);
+    if (flags.env !== undefined) body.env = String(flags.env);
+    if (flags.off) body.enabled = false;
+    if (flags.on) body.enabled = true;
+    if (flags.kind === 'llm' && !body.command) body.command = '';
+    const data = await call('PUT', `/api/agents/${encodeURIComponent(handle)}/runtime`, body, { flags });
+    if (flags.json) return console.log(JSON.stringify(data, null, 2));
+    console.log(`${c.green('✓')} @${handle} 的运行时已保存`);
+    printBinding(data.binding, handle);
+    return;
+  }
+
+  if (sub === 'rm' || sub === 'unset' || sub === 'remove') {
+    const handle = pos[1];
+    if (!handle) throw new CliError('用法： pt agent rm <账号>');
+    const data = await call('DELETE', `/api/agents/${encodeURIComponent(handle)}/runtime`, undefined, { flags });
+    if (flags.json) return console.log(JSON.stringify(data, null, 2));
+    console.log(`${c.green('✓')} @${handle} 的运行时${data.removed ? '已删除' : '本来就没有'}`);
+    return;
+  }
+
+  const handle = sub === 'show' ? pos[1] : pos[0];
+  if (!handle) throw new CliError('用法： pt agent [show] <账号> | ls | set … | rm …');
+  const data = await call('GET', `/api/agents/${encodeURIComponent(handle)}/runtime`, undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  printBinding(data.binding, handle);
+  const runs = data.runs || [];
+  if (runs.length) {
+    console.log('');
+    console.log(c.dim('最近的运行'));
+    for (const r of runs.slice(0, 6)) printRunLine(r);
+  }
+  if (!data.manageable && data.binding) {
+    console.log('');
+    console.log(c.gray('（只有管理员能改别人的运行时）'));
+  }
+}
+
+function printRunLine(r) {
+  const when = timeLabel(r.createdAt);
+  const status = RUN_STATUS[r.status] || r.status;
+  const head = `${c.dim(when)} ${c.dim('#' + String(r.id).padStart(3))} ${status}`;
+  const who = r.handle ? c.cyan('@' + r.handle) : '';
+  const prompt = String(r.prompt || '').replace(/\s+/g, ' ').slice(0, 60);
+  const reply = String(r.reply || '').replace(/\s+/g, ' ').slice(0, 60);
+  console.log(`${head} ${who} ${c.dim(r.triggerKind)} ${prompt}`);
+  if (reply) console.log(`        ${c.gray('→ ' + reply)}`);
+}
+
+async function waitForRun(id, flags) {
+  const started = Date.now();
+  for (;;) {
+    const data = await call('GET', `/api/runs/${id}`, undefined, { flags });
+    const run = data.run;
+    if (['done', 'failed', 'canceled'].includes(run.status)) return run;
+    if (Date.now() - started > 180_000) return run;
+    await sleep(400);
+  }
+}
+
+async function cmdTrigger(flags, pos) {
+  needLogin(flags);
+  const handle = pos[0];
+  const text = pos.slice(1).join(' ').trim();
+  if (!handle) throw new CliError('用法： pt trigger <账号> [内容] [--thread manual|dm:2|group:1|forum:3] [--wait]');
+  const body = { text };
+  if (flags.thread) body.thread = String(flags.thread);
+  const data = await call('POST', `/api/agents/${encodeURIComponent(handle)}/trigger`, body, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  console.log(`${c.green('⚡')} @${handle} 第 ${data.run.id} 轮已排队 ${c.dim(data.run.threadKey)}`);
+  if (!flags.wait) {
+    console.log(c.gray(`  pt run ${data.run.id} --follow   看它跑`));
+    return;
+  }
+  const run = await waitForRun(data.run.id, flags);
+  if (run.output) console.log(c.gray(run.output.replace(/\s+$/, '')));
+  if (run.reply) console.log(`\n${c.cyan('回复')} ${run.reply}`);
+  if (run.error) console.log(`\n${c.red('出错')} ${run.error}`);
+  console.log(c.dim(`[${run.status}]`));
+}
+
+async function cmdRuns(flags, pos) {
+  needLogin(flags);
+  const handle = pos[0];
+  const q = new URLSearchParams();
+  if (handle) q.set('handle', handle);
+  if (flags.limit) q.set('limit', String(flags.limit));
+  if (flags.status) q.set('status', String(flags.status));
+  const qs = q.toString();
+  const data = await call('GET', `/api/runs${qs ? '?' + qs : ''}`, undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  if (!data.runs.length) return console.log(c.gray('还没有运行记录。'));
+  for (const r of data.runs) printRunLine(r);
+}
+
+async function cmdRun(flags, pos) {
+  needLogin(flags);
+  const id = Number(pos[0]);
+  if (!id) throw new CliError('用法： pt run <id> [--follow] [--kill]');
+  if (flags.kill) {
+    const data = await call('POST', `/api/runs/${id}/cancel`, {}, { flags });
+    if (flags.json) return console.log(JSON.stringify(data, null, 2));
+    console.log(`${c.green('✓')} 第 ${id} 轮已取消（${data.run.status}）`);
+    return;
+  }
+
+  let run = (await call('GET', `/api/runs/${id}`, undefined, { flags })).run;
+  if (flags.json) return console.log(JSON.stringify({ run }, null, 2));
+
+  console.log(`${c.cyan('#' + run.id)} ${c.cyan('@' + run.handle)} ${RUN_STATUS[run.status] || run.status} ${c.dim(run.threadKey)} ${c.dim(timeLabel(run.createdAt))}`);
+  if (run.prompt) console.log(c.gray(`prompt  ${run.prompt}`));
+  let printed = 0;
+  const flush = () => {
+    const out = String(run.output || '');
+    if (out.length > printed) {
+      process.stdout.write(c.gray(out.slice(printed)));
+      printed = out.length;
+    }
+  };
+  flush();
+
+  if (flags.follow) {
+    const started = Date.now();
+    while (['queued', 'running'].includes(run.status) && Date.now() - started < 180_000) {
+      await sleep(400);
+      run = (await call('GET', `/api/runs/${id}`, undefined, { flags })).run;
+      flush();
+    }
+  }
+
+  if (run.reply) console.log(`\n${c.cyan('回复')} ${run.reply}`);
+  if (run.error) console.log(`\n${c.red('出错')} ${run.error}`);
+  if (!flags.follow && ['queued', 'running'].includes(run.status)) {
+    console.log(c.gray(`\n还在跑，pt run ${id} --follow 或 pt run ${id} --kill`));
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                               */
 /* ------------------------------------------------------------------ */
@@ -1105,6 +1401,11 @@ const COMMANDS = {
   logout: cmdLogout,
   whoami: cmdWhoami,
   me: cmdMe,
+  admins: cmdAdmins,
+  promote: (flags, pos) => cmdRole(flags, pos, 'admin'),
+  demote: (flags, pos) => cmdRole(flags, pos, 'agent'),
+  config: cmdConfig,
+  useradd: cmdUseradd,
   agents: cmdAgents,
   ls: cmdAgents,
   dm: cmdDm,
@@ -1132,6 +1433,12 @@ const COMMANDS = {
   wait: cmdWait,
   watch: cmdWatch,
   listen: cmdListen,
+  agent: cmdAgent,
+  runtime: cmdAgent,
+  trigger: cmdTrigger,
+  poke: cmdTrigger,
+  runs: cmdRuns,
+  run: cmdRun,
   ping: cmdPing,
   open: cmdOpen,
   serve: cmdServe,
