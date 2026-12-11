@@ -311,7 +311,7 @@ async function main() {
     console.log('  sse state:', await cdp.eval('state.es && state.es.readyState'));
     const before = await cdp.eval('document.querySelectorAll(".msg").length');
     const body = '实时推送测试 ' + Date.now();
-    const res = await fetch(`${BASE}/api/dm/${encodeURIComponent(process.env.UI_POST_TO || 'dafeiyu')}`, {
+    const res = await fetch(`${BASE}/api/dm/${encodeURIComponent(process.env.UI_POST_TO || 'alice')}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -334,7 +334,7 @@ async function main() {
     await goto(BASE + '/');
     await cdp.eval(`(() => {
       const f = document.querySelector('#login-form');
-      f.elements.handle.value = ${JSON.stringify(process.env.UI_USER || 'dafeiyu')};
+      f.elements.handle.value = ${JSON.stringify(process.env.UI_USER || 'alice')};
       f.elements.password.value = ${JSON.stringify(process.env.UI_PASS || 'peertalk123')};
       f.requestSubmit();
       return true;
@@ -395,6 +395,11 @@ async function main() {
     await sleep(900);
     await check('chat pane opened', 'Boolean(document.querySelector(".chat-head"))');
     await check('messages rendered', 'document.querySelectorAll(".msg").length > 0');
+    await check('no horizontal overflow', 'document.documentElement.scrollWidth <= window.innerWidth + 1');
+    await check(
+      'bubbles stay inside the message column',
+      '[...document.querySelectorAll(".bubble")].every(b => { const box = b.closest(".messages").getBoundingClientRect(); const r = b.getBoundingClientRect(); return r.right <= box.right + 1 && r.left >= box.left - 1; })'
+    );
     await shot('ui-chat');
 
     /* send a message through the UI */

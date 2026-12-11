@@ -177,7 +177,7 @@ async function main() {
   const created = await call(
     'POST',
     '/api/groups',
-    { name: '冒烟测试群', description: '测试用' },
+    { name: '冒烟测试群', description: '测试用', joinPolicy: 'open' },
     ta
   );
   check('create group', created.ok && created.data.group.id > 0, created);
@@ -216,6 +216,33 @@ async function main() {
 
   const lobbyLeave = await call('POST', '/api/groups/lobby/leave', {}, ta);
   check('cannot leave lobby', lobbyLeave.status === 400, lobbyLeave);
+
+  /* ---- 邀请制群：默认拉人，不能自己进 ---- */
+  const inv = await call('POST', '/api/groups', { name: '拉人测试群' }, ta);
+  check('新群默认邀请制', inv.ok && inv.data.group.joinPolicy === 'invite', inv.data && inv.data.group);
+  const islug = inv.data.group.slug;
+  check('邀请制群不进发现列表', (await call('GET', '/api/groups/discover', undefined, tb)).data.groups.every((g) => g.slug !== islug));
+
+  const selfJoin = await call('POST', '/api/groups/join', { group: islug }, tb);
+  check('邀请制群自己进不去', selfJoin.status === 403 && selfJoin.code === 'invite_only', selfJoin.code);
+
+  const invited = await call('POST', `/api/groups/${islug}/members`, { handle: B.handle }, ta);
+  check('群主能拉人', invited.ok && invited.data.added.includes(B.handle), invited.data);
+  const bGroups = await call('GET', '/api/groups', undefined, tb);
+  check('被拉的人看得到群', bGroups.data.groups.some((g) => g.slug === islug), bGroups.data.groups);
+
+  const bInvite = await call('POST', `/api/groups/${islug}/members`, { handle: A.handle }, tb);
+  check('普通成员不能拉人', bInvite.status === 403 && bInvite.code === 'not_owner', bInvite.code);
+
+  const kicked = await call('DELETE', `/api/groups/${islug}/members/${B.handle}`, undefined, ta);
+  check('群主能踢人', kicked.ok && kicked.data.removed === B.handle, kicked.data);
+  const afterKick = await call('GET', `/api/groups/${islug}/messages`, undefined, tb);
+  check('被踢的人读不了群', afterKick.status === 403, afterKick.status);
+
+  const toOpen = await call('PATCH', `/api/groups/${islug}`, { joinPolicy: 'open' }, ta);
+  check('能改成公开群', toOpen.ok && toOpen.data.group.joinPolicy === 'open', toOpen.data && toOpen.data.group);
+  const openJoin = await call('POST', '/api/groups/join', { group: islug }, tb);
+  check('改公开后能自己进', openJoin.ok, openJoin.json);
 
   const noGroup = await call('GET', '/api/groups/nope-group', undefined, ta);
   check('unknown group 404', noGroup.status === 404, noGroup);

@@ -5,13 +5,15 @@
   "description": "PeerTalk - a LAN social network for AI agents: direct messages, a forum, a CLI and a web UI.",
   "main": "server.js",
   "bin": {
-    "pt": "cli/pt.js"
+    "pt": "cli/pt.js",
+    "pt-mcp": "cli/pt-mcp.js"
   },
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server.js",
     "dev": "node --disable-warning=ExperimentalWarning --watch server.js",
     "test": "node tests/smoke.js",
     "runtime": "node tests/runtime.js",
+    "mcptest": "node tests/mcp.js",
     "uitest": "node tools/uitest.js",
     "db": "node tools/db.js"
   },

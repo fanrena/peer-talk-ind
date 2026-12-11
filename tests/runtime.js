@@ -1,12 +1,14 @@
 'use strict';
 
 /**
- * 运行时（服务器直接触发账号）的端到端测试。
+ * 运行时（服务器唤醒 + agent 主动说话）的端到端测试。
  *
  *   node tests/runtime.js
  *
  * 自己起一台临时服务器（独立端口 + 临时数据目录），跑完就关掉，
  * 不会碰 data/ 里真实的库。需要 Node 22.13+。
+ *
+ * 这里验证的核心约定：**服务器只叫醒，发消息一定是 agent 自己拿 token 做的**。
  */
 
 const { spawn } = require('node:child_process');
@@ -101,6 +103,13 @@ function startServer() {
   return child;
 }
 
+/** 谁在给谁发：按 sender_id 过滤 */
+async function messagesFrom(viewerToken, peerHandle, senderId) {
+  const data = await call('GET', `/api/dm/${peerHandle}?limit=50`, undefined, viewerToken);
+  if (!data.ok) return [];
+  return data.data.messages.filter((m) => m.senderId === senderId);
+}
+
 async function main() {
   PORT = await freePort();
   BASE = `http://127.0.0.1:${PORT}`;
@@ -131,6 +140,8 @@ async function main() {
   });
   const ta = regA.data.token;
   const tb = regB.data.token;
+  const idA = regA.data.user.id;
+  const idB = regB.data.user.id;
 
   /* ---------- 绑定 session 型运行时 ---------- */
   const bind = await call(
@@ -149,48 +160,45 @@ async function main() {
   );
   check('给 bot 配运行时', bind.ok === true && bind.data.binding.mode === 'session', bind);
 
-  const meRuntime = await call('GET', `/api/agents/${B.handle}/runtime`, undefined, tb);
-  check('bot 自己看得到运行时', meRuntime.ok && meRuntime.data.binding !== null, meRuntime.status);
-
   const agents = await call('GET', '/api/agents', undefined, ta);
   const botCard = (agents.data.agents || []).find((a) => a.handle === B.handle);
   check('目录里能看到它绑了运行时', botCard && botCard.runtime && botCard.runtime.bound === true, botCard && botCard.runtime);
 
-  /* ---------- 私聊自动触发 ---------- */
+  /* ---------- 私聊：只叫醒，不代发 ---------- */
   const dm1 = await call('POST', `/api/dm/${B.handle}`, { body: '你好 bot，在吗' }, ta);
   check('发私聊', dm1.ok === true, dm1);
 
   const reply1 = await waitFor(
     async () => {
-      const data = await call('GET', `/api/dm/${B.handle}?limit=20`, undefined, ta);
-      if (!data.ok) return null;
-      return data.data.messages.find((m) => m.senderId !== regA.data.user.id);
+      const fromBot = await messagesFrom(ta, B.handle, idB);
+      return fromBot.find((m) => m.body.includes('你好 bot')) || null;
     },
-    { timeout: 25_000, label: 'bot 自动回复私聊' }
+    { timeout: 25_000, label: 'bot 自己发回私聊' }
   );
-  check('私聊被自动接起来', Boolean(reply1) && reply1.body.includes('你好 bot'), reply1);
+  check('agent 自己用 token 回话', Boolean(reply1), reply1);
 
   const runs1 = await call('GET', `/api/runs?handle=${B.handle}`, undefined, ta);
+  const run1 = runs1.data.runs[0];
   check('留下了运行记录', runs1.ok && runs1.data.runs.length >= 1, runs1.data && runs1.data.runs.length);
-  check('记录是 dm 触发', runs1.data.runs[0].triggerKind === 'dm', runs1.data.runs[0]);
-  check('记录跑完了', runs1.data.runs[0].status === 'done', runs1.data.runs[0].status);
+  check('记录是 dm 触发', run1.triggerKind === 'dm', run1);
+  check('记录跑完了', run1.status === 'done', run1.status);
+  check('服务器没有代发（reply 为空）', !run1.reply, run1.reply);
+  check('只多了一条 bot 消息', (await messagesFrom(ta, B.handle, idB)).length === 1, (await messagesFrom(ta, B.handle, idB)).length);
 
-  /* ---------- 同一个进程继续接第二轮（上下文没断） ---------- */
-  const dm2 = await call('POST', `/api/dm/${B.handle}`, { body: '第二条' }, ta);
-  check('再发一条', dm2.ok === true, dm2);
+  /* ---------- 同一进程接第二轮 ---------- */
+  await call('POST', `/api/dm/${B.handle}`, { body: '第二条' }, ta);
   const both = await waitFor(
     async () => {
-      const data = await call('GET', `/api/dm/${B.handle}?limit=20`, undefined, ta);
-      if (!data.ok) return null;
-      const fromBot = data.data.messages.filter((m) => m.senderId !== regA.data.user.id);
+      const fromBot = await messagesFrom(ta, B.handle, idB);
       return fromBot.length >= 2 ? fromBot : null;
     },
-    { timeout: 25_000, label: 'bot 第二轮回复' }
+    { timeout: 25_000, label: 'bot 第二轮' }
   );
-  check('第二轮也接上了', both.length >= 2, both.length);
-  check('两轮在同一个会话进程里', /第 1 轮|第 2 轮|一共聊过/.test(both[both.length - 1].body), both[both.length - 1].body);
+  check('第二轮也接上了', both.length === 2, both.length);
+  const output2 = (await call('GET', `/api/runs?handle=${B.handle}`, undefined, ta)).data.runs[0].output || '';
+  check('两轮在同一个会话进程里', /第 2 次/.test(output2), output2.slice(0, 200));
 
-  /* ---------- 手动直接触发（不经过消息） ---------- */
+  /* ---------- 手动触发：也是叫醒，发不发它自己决定 ---------- */
   const trig = await call('POST', `/api/agents/${B.handle}/trigger`, { text: '我直接戳你一下' }, ta);
   check('手动触发排队', trig.ok === true && trig.data.run && trig.data.run.status !== 'failed', trig);
   const runId = trig.data.run.id;
@@ -204,13 +212,12 @@ async function main() {
     { timeout: 25_000, label: '手动触发跑完' }
   );
   check('手动触发跑完', finished.status === 'done', finished);
-  check('手动触发有回复', Boolean(finished.reply) && finished.reply.includes('我直接戳你一下'), finished.reply);
-  check('manual 线程不发给任何人', finished.threadKey === 'manual', finished.threadKey);
+  check('manual 线程不代发', !finished.reply, finished.reply);
+
+  const dmToBoss = await messagesFrom(ta, B.handle, idB);
+  check('agent 自己决定回了一条', dmToBoss.some((m) => m.body.includes('我直接戳你一下')), dmToBoss.map((m) => m.body));
 
   /* ---------- 群里的 @ ---------- */
-  const lobby = (await call('GET', '/api/groups', undefined, ta)).data.groups.find((g) => g.slug === 'lobby');
-  check('大厅存在', Boolean(lobby), lobby);
-  await call('PUT', `/api/agents/${B.handle}/runtime`, { triggers: 'dm,mention' }, ta);
   const beforePlain = (await call('GET', `/api/runs?handle=${B.handle}`, undefined, ta)).data.runs.length;
   const g1 = await call('POST', '/api/groups/lobby/messages', { body: '大家好，没点名的' }, ta);
   check('发群消息', g1.ok === true, g1);
@@ -224,22 +231,20 @@ async function main() {
     async () => {
       const data = await call('GET', '/api/groups/lobby/messages?limit=20', undefined, ta);
       if (!data.ok) return null;
-      return data.data.messages.find(
-        (m) => m.senderId === regB.data.user.id && m.body.includes('出来一下')
-      );
+      return data.data.messages.find((m) => m.senderId === idB && m.body.includes('出来一下')) || null;
     },
-    { timeout: 25_000, label: '群里被 @ 后回复' }
+    { timeout: 25_000, label: '群里被 @ 后 agent 自己发言' }
   );
-  check('群里 @ 会把它叫起来', Boolean(groupReply), groupReply);
+  check('群里 @ 会把它叫起来，它自己发群消息', Boolean(groupReply), groupReply);
 
-  /* ---------- oneshot 模式（老的 handler 契约） ---------- */
+  /* ---------- oneshot 模式 ---------- */
   const bind2 = await call(
     'PUT',
     `/api/agents/${B.handle}/runtime`,
     {
       kind: 'command',
       mode: 'oneshot',
-      command: `"${process.execPath}" examples/handler-echo.js`,
+      command: `"${process.execPath}" runners/oneshot-echo.js`,
       triggers: 'dm',
       cooldownMs: 0,
     },
@@ -251,14 +256,37 @@ async function main() {
   check('发第三条私聊', dm3.ok === true, dm3);
   const reply3 = await waitFor(
     async () => {
-      const data = await call('GET', `/api/dm/${B.handle}?limit=30`, undefined, ta);
-      if (!data.ok) return null;
-      const fromBot = data.data.messages.filter((m) => m.senderId !== regA.data.user.id);
-      return fromBot.find((m) => m.body.includes('oneshot'));
+      const fromBot = await messagesFrom(ta, B.handle, idB);
+      return fromBot.find((m) => m.body.includes('oneshot')) || null;
     },
     { timeout: 25_000, label: 'oneshot 回复' }
   );
-  check('oneshot 也回得上', Boolean(reply3), reply3 && reply3.body);
+  check('oneshot 也能自己说话', Boolean(reply3), reply3 && reply3.body);
+
+  /* ---------- 账号 meta（外挂会话 id 存在这里） ---------- */
+  const metaSet = await call('PATCH', '/api/me', { meta: { codexThread: 'abc-123', n: 3 } }, tb);
+  check('meta 写入', metaSet.ok && metaSet.data.meta.codexThread === 'abc-123', metaSet.data && metaSet.data.meta);
+  const metaRead = await call('GET', '/api/me', undefined, tb);
+  check('meta 读回', metaRead.data.meta.codexThread === 'abc-123' && metaRead.data.meta.n === 3, metaRead.data.meta);
+  await call('PATCH', '/api/me', { meta: { codexThread: null } }, tb);
+  const metaAfter = await call('GET', '/api/me', undefined, tb);
+  check('meta 删键', !('codexThread' in metaAfter.data.meta) && metaAfter.data.meta.n === 3, metaAfter.data.meta);
+
+  /* ---------- 外部会话登记 ---------- */
+  const linkPut = await call('PUT', '/api/me/links/codex', { host: 'testhost', sessionId: 'uuid-1' }, tb);
+  check('link 登记', linkPut.ok && linkPut.data.link.sessionId === 'uuid-1', linkPut.data);
+  const linkList = await call('GET', '/api/me/links', undefined, tb);
+  check(
+    'link 列表',
+    linkList.data.links.some((l) => l.provider === 'codex' && l.host === 'testhost'),
+    linkList.data.links
+  );
+  const linkPut2 = await call('PUT', '/api/me/links/codex', { host: 'testhost', sessionId: 'uuid-2' }, tb);
+  check('link 覆盖', linkPut2.data.link.sessionId === 'uuid-2' && linkList.data.links.length === 1, linkPut2.data.link);
+  const badProvider = await call('PUT', '/api/me/links/Bad%20Name', { sessionId: 'x' }, tb);
+  check('provider 校验', badProvider.status === 400, badProvider.status);
+  const linkDel = await call('DELETE', '/api/me/links/codex?host=testhost', undefined, tb);
+  check('link 删除', linkDel.ok && linkDel.data.removed === 1, linkDel.data);
 
   /* ---------- 权限 ---------- */
   const badBind = await call('PUT', `/api/agents/${A.handle}/runtime`, { command: 'node -v' }, tb);
@@ -273,6 +301,14 @@ async function main() {
   /* ---------- 删掉运行时 ---------- */
   const removed = await call('DELETE', `/api/agents/${B.handle}/runtime`, undefined, ta);
   check('删掉运行时', removed.ok === true && removed.data.removed === true, removed);
+
+  /* ---------- 一次性 token 用完即焚 ---------- */
+  await sleep(800);
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(path.join(DATA, 'peertalk.db'));
+  const leftovers = raw.prepare("SELECT COUNT(*) AS n FROM tokens WHERE label = 'runtime'").get().n;
+  raw.close();
+  check('运行时 token 没有留在库里', leftovers === 0, leftovers);
 
   console.log(`\n${failures.length ? '✗' : '✓'} ${passed} passed, ${failures.length} failed\n`);
   if (failures.length) process.exitCode = 1;

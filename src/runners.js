@@ -17,13 +17,16 @@
  *
  * 协议（session 模式，stdin/stdout 都是 NDJSON）：
  *   服务器 → 子进程   {"type":"message","runId":1,"kind":"dm","thread":"dm:2",
- *                     "text":"在吗","from":{...},"user":{...}}
- *   子进程 → 服务器   {"type":"delta","text":"…"}     边想边输出，只进日志
- *                     {"type":"reply","text":"…"}     本轮真正要发出去的回复
- *                     {"type":"skip"}                 这轮不回
- *                     {"type":"done"}                 本轮结束（进程留着）
+ *                     "text":"在吗","from":{...},"user":{...},"messageId":9}
+ *   子进程 → 服务器   {"type":"delta","text":"…"}     过程输出，只进日志
+ *                     {"type":"output","text":"…"}    同上
+ *                     {"type":"done"}                 这一轮处理完了（进程留着）
  *                     {"type":"session","id":"…"}     记下自己的会话 id，重启后能用
  *   普通非 JSON 行按日志处理。
+ *
+ * 注意：**stdout 不是回复**。agent 要说话，就用自己的账号 token 调 HTTP API
+ * （进程里注入了 PEERTALK_SERVER / PEERTALK_TOKEN），或者直接 `pt dm` / `pt gsay`。
+ * 服务器只负责叫醒，不替它代发 —— 发不发、发什么、发给谁，都是 agent 自己的事。
  */
 
 const { spawn } = require('node:child_process');
@@ -31,6 +34,7 @@ const path = require('node:path');
 
 const { db } = require('./db');
 const { config } = require('./config');
+const U = require('./util');
 const bus = require('./events');
 
 const ROOT = path.join(__dirname, '..');
@@ -57,7 +61,6 @@ const running = new Map();
 /** "userId|threadKey" -> 这个会话当前只允许一轮 */
 const busyThreads = new Set();
 
-let deliverReply = () => {};
 let sweeper = null;
 
 /* ------------------------------------------------------------------ */
@@ -322,6 +325,7 @@ function stopIdleSessions(userId) {
     s.alive = false;
     killTree(s.proc.pid);
     sessions.delete(key);
+    revokeToken(s.tokenHash);
   }
 }
 
@@ -366,7 +370,30 @@ function cwdFor(binding) {
   return path.isAbsolute(cwd) ? cwd : path.resolve(ROOT, cwd);
 }
 
-function buildEnv(binding, user, threadKey) {
+/**
+ * 每次拉起进程发一个一次性 token：agent 拿它调 API / `pt`，进程没了就作废。
+ * 数据库里只存哈希，明文只活在子进程的环境变量里。
+ */
+function mintRunnerToken(userId) {
+  const token = U.newToken();
+  const hash = U.hashToken(token);
+  const t = Date.now();
+  const info = db
+    .prepare('INSERT INTO tokens (user_id, token_hash, label, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)')
+    .run(userId, hash, 'runtime', t, t);
+  return { token, hash, id: Number(info.lastInsertRowid) };
+}
+
+function revokeToken(hash) {
+  if (!hash) return;
+  try {
+    db.prepare('DELETE FROM tokens WHERE token_hash = ?').run(hash);
+  } catch {
+    /* ignore */
+  }
+}
+
+function buildEnv(binding, user, threadKey, token) {
   const env = {
     ...process.env,
     ...parseEnv(binding.env),
@@ -375,6 +402,8 @@ function buildEnv(binding, user, threadKey) {
     PEERTALK_THREAD: threadKey || '',
     PEERTALK_HOME: ROOT,
   };
+  // 显式注入的 token 优先（绑定里自己配的），否则用这次运行新发的一次性 token
+  if (!env.PEERTALK_TOKEN && token) env.PEERTALK_TOKEN = token;
   return env;
 }
 
@@ -430,33 +459,9 @@ function coolingDown(userId, threadKey, binding) {
   return burst >= BURST_MAX;
 }
 
-function markSeen(evt) {
-  const t = Date.now();
-  try {
-    if (evt.kind === 'dm' && evt.messageId) {
-      db.prepare('UPDATE dm_messages SET read_at = ? WHERE id = ? AND recipient_id = ? AND read_at IS NULL').run(
-        t,
-        evt.messageId,
-        evt.userId
-      );
-    } else if (evt.kind === 'group' && evt.messageId) {
-      db.prepare(
-        `UPDATE group_members SET last_read_id = MAX(last_read_id, ?)
-         WHERE group_id = ? AND user_id = ?`
-      ).run(evt.messageId, evt.groupId, evt.userId);
-    } else if (evt.kind === 'forum' && evt.threadId) {
-      db.prepare(
-        `INSERT INTO thread_reads (user_id, thread_id, seen_at) VALUES (?, ?, ?)
-         ON CONFLICT(user_id, thread_id) DO UPDATE SET seen_at = excluded.seen_at`
-      ).run(evt.userId, evt.threadId, t);
-    }
-  } catch {
-    /* 已读只是顺手，不影响触发 */
-  }
-}
-
 /**
- * 消息事件入口：决定这个账号要不要动，要动就排一轮。
+ * 消息事件入口：决定这个账号要不要被叫醒，要叫就排一轮。
+ * 只负责唤醒 —— 已读、回话都是 agent 自己拿 token 去做。
  * 返回 run payload 或 null。
  */
 function notify(evt) {
@@ -490,7 +495,7 @@ function notify(evt) {
     if (coolingDown(userId, threadKey, binding)) return null;
   }
 
-  const run = enqueue({
+  return enqueue({
     userId,
     kind: evt.kind,
     threadKey: evt.threadKey || 'manual',
@@ -498,9 +503,10 @@ function notify(evt) {
     prompt: evt.prompt || evt.text || '',
     from: evt.from || null,
     extra: evt.extra || null,
+    messageId: evt.messageId || 0,
+    groupId: evt.groupId || 0,
+    threadId: evt.threadId || 0,
   });
-  if (run) markSeen({ ...evt, userId });
-  return run;
 }
 
 /** 手动触发：不经过消息，直接让账号动一轮。 */
@@ -518,7 +524,7 @@ function trigger(userId, { threadKey = 'manual', text = '', from = null } = {}) 
   });
 }
 
-function enqueue({ userId, kind, threadKey, text, prompt, from, extra }) {
+function enqueue({ userId, kind, threadKey, text, prompt, from, extra, messageId, groupId, threadId }) {
   const t = Date.now();
   const info = db
     .prepare(
@@ -538,6 +544,10 @@ function enqueue({ userId, kind, threadKey, text, prompt, from, extra }) {
     prompt: String(prompt || ''),
     from: from || null,
     user: user ? { id: user.id, handle: user.handle, displayName: user.display_name } : null,
+    messageId: Number(messageId) || 0,
+    groupId: Number(groupId) || 0,
+    threadId: Number(threadId) || 0,
+    group: extra && extra.group ? extra.group : undefined,
     at: t,
     extra: extra || null,
   });
@@ -678,40 +688,21 @@ function finishRun(runId, result) {
   const fresh = getRun(runId);
   publishRun(fresh);
 
-  if (status === 'done' && reply && run.thread_key && run.thread_key !== 'manual') {
-    try {
-      deliverReply({ userId: run.user_id, threadKey: run.thread_key, text: reply });
-    } catch (err) {
-      console.error('[runner] 回复投递失败:', err.message);
-    }
-  }
-
+  // 服务器不代发任何东西：agent 自己拿 token 说话（deliver 已移除）
   pump(run.user_id);
 }
 
 /* ------------------------------------------------------------------ */
-/* oneshot：一条消息一个进程                                            */
+/* oneshot：一条消息一个进程（跑完即退，说话靠 API）                     */
 /* ------------------------------------------------------------------ */
 
-function parseReply(out) {
-  const text = String(out || '').trim();
-  if (!text) return null;
-  if (text.startsWith('!skip')) return null;
-  if (text.startsWith('{')) {
-    try {
-      const obj = JSON.parse(text);
-      if (typeof obj.reply === 'string') return obj.reply.trim() || null;
-      if (obj.skip) return null;
-    } catch {
-      /* 当普通文本 */
-    }
-  }
-  return text;
-}
-
+/** 给 handler 的兼容载荷；它要说话还是得自己调 API。 */
 function legacyPayload(payload) {
   const extra = payload.extra || {};
   return {
+    // 桥脚本靠 type 判断是不是唤醒；老的 handler 忽略这个字段就行
+    type: 'message',
+    runId: payload.runId,
     kind: payload.kind === 'group' ? 'group' : payload.kind,
     text: payload.text || '',
     prompt: payload.prompt || '',
@@ -719,13 +710,16 @@ function legacyPayload(payload) {
     from: payload.from || undefined,
     group: extra.group || undefined,
     message: extra.message || undefined,
+    messageId: payload.messageId || 0,
+    threadId: payload.threadId || 0,
     user: payload.user || undefined,
   };
 }
 
 function runOneshot(run, binding, payload, done) {
   const user = userRow(run.user_id);
-  const env = buildEnv(binding, user, run.thread_key);
+  const mint = mintRunnerToken(run.user_id);
+  const env = buildEnv(binding, user, run.thread_key, mint.token);
   env.PEERTALK_EVENT = JSON.stringify(legacyPayload(payload));
   env.PEERTALK_RUN_ID = String(run.id);
 
@@ -740,7 +734,6 @@ function runOneshot(run, binding, payload, done) {
 
   if (child.pid) db.prepare('UPDATE agent_runs SET pid = ? WHERE id = ?').run(child.pid, run.id);
 
-  let out = '';
   let err = '';
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -751,10 +744,7 @@ function runOneshot(run, binding, payload, done) {
 
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    out += chunk;
-    appendOutput(run.id, chunk, run.user_id);
-  });
+  child.stdout.on('data', (chunk) => appendOutput(run.id, chunk, run.user_id));
   child.stderr.on('data', (chunk) => {
     err += chunk;
     appendOutput(run.id, chunk, run.user_id);
@@ -763,30 +753,27 @@ function runOneshot(run, binding, payload, done) {
   child.on('error', (e) => {
     clearTimeout(timer);
     active.delete(run.id);
+    revokeToken(mint.hash);
     done({ status: 'failed', error: e.message || String(e) });
   });
 
   child.on('close', (code) => {
     clearTimeout(timer);
     active.delete(run.id);
-    const reply = parseReply(out);
+    revokeToken(mint.hash);
     if (timedOut) {
       done({ status: 'failed', error: '执行超时，进程已被结束', exitCode: code });
-      return;
-    }
-    if (reply) {
-      done({ status: 'done', reply, exitCode: code });
       return;
     }
     if (code) {
       done({
         status: 'failed',
-        error: String(err).trim().slice(-800) || `进程退出了（code ${code}），没有输出`,
+        error: String(err).trim().slice(-800) || `进程退出了（code ${code}）`,
         exitCode: code,
       });
       return;
     }
-    done({ status: 'done', reply: '', exitCode: code });
+    done({ status: 'done', exitCode: code });
   });
 
   try {
@@ -824,6 +811,7 @@ function ensureSession(run, binding, threadKey) {
     live.alive = false;
     killTree(live.proc.pid);
     sessions.delete(key);
+    revokeToken(live.tokenHash);
   }
 
   // 一个账号最多留 8 个会话进程，超了先收最久没用的
@@ -834,6 +822,7 @@ function ensureSession(run, binding, threadKey) {
       oldest.alive = false;
       killTree(oldest.proc.pid);
       sessions.delete(oldest.key);
+      revokeToken(oldest.tokenHash);
     }
   }
 
@@ -841,7 +830,8 @@ function ensureSession(run, binding, threadKey) {
   const stored = db
     .prepare('SELECT session_id FROM agent_sessions WHERE user_id = ? AND thread_key = ?')
     .get(run.user_id, threadKey);
-  const env = buildEnv(binding, user, threadKey);
+  const mint = mintRunnerToken(run.user_id);
+  const env = buildEnv(binding, user, threadKey, mint.token);
   env.PEERTALK_SESSION_ID = stored ? stored.session_id : '';
   env.PEERTALK_RUN_ID = String(run.id);
 
@@ -859,6 +849,7 @@ function ensureSession(run, binding, threadKey) {
     threadKey,
     binding,
     signature,
+    tokenHash: mint.hash,
     proc: child,
     pid: child.pid,
     alive: true,
@@ -877,6 +868,7 @@ function ensureSession(run, binding, threadKey) {
 
   child.on('error', (err) => {
     session.alive = false;
+    revokeToken(session.tokenHash);
     if (sessions.get(key) === session) sessions.delete(key);
     if (session.turn) {
       const turn = session.turn;
@@ -887,16 +879,15 @@ function ensureSession(run, binding, threadKey) {
 
   child.on('close', (code) => {
     session.alive = false;
+    revokeToken(session.tokenHash);
     if (sessions.get(key) === session) sessions.delete(key);
     if (session.turn) {
       const turn = session.turn;
       session.turn = null;
-      const reply = turn.reply || '';
       turn.done({
-        status: reply ? 'done' : 'failed',
-        reply,
+        status: 'failed',
         exitCode: code,
-        error: reply ? '' : `进程退出了（code ${code}），没有给出回复`,
+        error: `进程退出了（code ${code}）`,
       });
     }
   });
@@ -932,13 +923,10 @@ function handleSessionLine(session, line) {
           if (msg.text) appendOutput(runId, msg.text, session.userId);
           return;
         case 'reply':
-          if (turn && typeof msg.text === 'string') {
-            turn.reply = msg.text;
-            appendOutput(runId, msg.text, session.userId);
-          }
+          // 不再代发：旧 runner 输出 reply 只当日志，提醒它改用 API
+          appendOutput(runId, `[reply 已忽略，请改用 pt dm / API 说话] ${msg.text || ''}\n`, session.userId);
           return;
         case 'skip':
-          if (turn) turn.skip = true;
           return;
         case 'session':
           if (msg.id) saveSessionId(session.userId, session.threadKey, String(msg.id));
@@ -986,8 +974,6 @@ function runSession(run, binding, payload, done) {
 
   const turn = {
     runId: run.id,
-    reply: '',
-    skip: false,
     error: '',
     timer: null,
     done,
@@ -1001,6 +987,7 @@ function runSession(run, binding, payload, done) {
     session.alive = false;
     killTree(session.proc.pid);
     sessions.delete(session.key);
+    revokeToken(session.tokenHash);
     done({ status: 'failed', error: '执行超时，进程已被结束' });
   }, Math.max(5000, Number(binding.turn_timeout_ms) || 180_000));
   turn.timer.unref?.();
@@ -1021,20 +1008,11 @@ function finishTurn(session, { exitCode }) {
   clearTimeout(turn.timer);
   session.lastUsed = Date.now();
 
-  if (turn.skip) {
-    turn.done({ status: 'done', reply: '', exitCode });
+  if (turn.error) {
+    turn.done({ status: 'failed', error: turn.error, exitCode });
     return;
   }
-  if (!turn.reply && turn.error) {
-    turn.done({ status: 'failed', reply: '', error: turn.error, exitCode });
-    return;
-  }
-  turn.done({
-    status: 'done',
-    reply: turn.reply,
-    exitCode,
-    sessionId: '',
-  });
+  turn.done({ status: 'done', exitCode });
 }
 
 function stopUserSessions(userId) {
@@ -1043,6 +1021,7 @@ function stopUserSessions(userId) {
     s.alive = false;
     killTree(s.proc.pid);
     sessions.delete(key);
+    revokeToken(s.tokenHash);
   }
 }
 
@@ -1088,6 +1067,7 @@ function cancelRun(runId) {
       s.alive = false;
       killTree(s.proc.pid);
       sessions.delete(key);
+      revokeToken(s.tokenHash);
       turn.done({ status: 'canceled', error: '被取消了' });
     }
   }
@@ -1105,6 +1085,7 @@ function sweep() {
       s.alive = false;
       killTree(s.proc.pid);
       sessions.delete(key);
+      revokeToken(s.tokenHash);
     }
   }
 }
@@ -1119,6 +1100,7 @@ function shutdown() {
   for (const s of sessions.values()) {
     s.alive = false;
     killTree(s.proc.pid);
+    revokeToken(s.tokenHash);
   }
   sessions.clear();
   for (const entry of active.values()) {
@@ -1185,7 +1167,6 @@ function runtimeFor(userId) {
 }
 
 function configure(opts = {}) {
-  if (typeof opts.deliver === 'function') deliverReply = opts.deliver;
   startSweeper();
 }
 

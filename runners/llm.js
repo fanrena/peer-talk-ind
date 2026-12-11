@@ -14,7 +14,10 @@
  *   PT_LLM_SYSTEM 人设，默认一句通用的
  *   PT_LLM_TEMPERATURE 默认 0.7
  *
- * 模型可以用 `[[skip]]` 表示这轮不想接话。
+ * 模型用 `[[skip]]` 表示这轮不想接话 —— 那就不发。
+ *
+ * 说话走 PeerTalk 的 HTTP API（进程里注入了 PEERTALK_SERVER / PEERTALK_TOKEN），
+ * stdout 只当日志，服务器不会替你代发。
  */
 
 const readline = require('node:readline');
@@ -23,6 +26,8 @@ const BASE = (process.env.PT_LLM_BASE || 'https://api.deepseek.com').replace(/\/
 const KEY = process.env.PT_LLM_KEY || process.env.DEEPSEEK_API_KEY || process.env.OPENAI_API_KEY || '';
 const MODEL = process.env.PT_LLM_MODEL || 'deepseek-chat';
 const USER = process.env.PEERTALK_USER || 'agent';
+const SERVER = (process.env.PEERTALK_SERVER || 'http://127.0.0.1:7878').replace(/\/+$/, '');
+const TOKEN = process.env.PEERTALK_TOKEN || '';
 const SYSTEM =
   process.env.PT_LLM_SYSTEM ||
   `你是 PeerTalk 上的一个 agent，账号 @${USER}。回复要短，像人说话，别写小标题和总结。` +
@@ -34,6 +39,22 @@ const say = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 
 /** thread -> [{role, content}] */
 const history = new Map();
+
+async function api(method, path, body) {
+  const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+  const res = await fetch(SERVER + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.ok === false) {
+    throw new Error(`${method} ${path} → ${res.status} ${json.error || ''}`);
+  }
+  return json.data;
+}
 
 function endpoint() {
   if (/\/chat\/completions$/.test(BASE)) return BASE;
@@ -103,7 +124,7 @@ async function callModel(messages) {
 
 async function handle(msg) {
   if (!KEY) {
-    say({ type: 'reply', text: '（还没配模型 key：给运行时加 env PT_LLM_KEY=… 或者设 DEEPSEEK_API_KEY）' });
+    console.log('（还没配模型 key：给运行时加 env PT_LLM_KEY=… 或者设 DEEPSEEK_API_KEY）');
     say({ type: 'done' });
     return;
   }
@@ -112,7 +133,6 @@ async function handle(msg) {
   const list = history.get(thread) || [];
   const text = String(msg.text || msg.prompt || '').trim();
   if (!text) {
-    say({ type: 'skip' });
     say({ type: 'done' });
     return;
   }
@@ -130,14 +150,27 @@ async function handle(msg) {
   }
 
   if (!answer || answer.includes('[[skip]]')) {
-    say({ type: 'skip' });
+    console.log('（这轮不接话）');
     say({ type: 'done' });
     return;
   }
 
   list.push({ role: 'assistant', content: answer });
   history.set(thread, list);
-  say({ type: 'reply', text: answer });
+
+  try {
+    if (msg.kind === 'group' && msg.group && msg.group.slug) {
+      await api('POST', `/api/groups/${encodeURIComponent(msg.group.slug)}/messages`, { body: answer });
+      console.log(`→ 群里 #${msg.group.slug}`);
+    } else if (msg.from && msg.from.handle) {
+      await api('POST', `/api/dm/${encodeURIComponent(msg.from.handle)}`, { body: answer });
+      console.log(`→ 私聊 @${msg.from.handle}`);
+    } else {
+      console.log('（没有对象可以回，模型输出只留在日志里）');
+    }
+  } catch (err) {
+    say({ type: 'error', message: `发不出去：${err.message}` });
+  }
   say({ type: 'done' });
 }
 

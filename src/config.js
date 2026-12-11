@@ -8,7 +8,7 @@
  *     "port": 7878,
  *     "host": "0.0.0.0",
  *     "name": "PeerTalk",
- *     "admins": ["dafeiyu"],
+ *     "admins": ["alice"],
  *     "firstUserAdmin": true,
  *     "openRegistration": true
  *   }

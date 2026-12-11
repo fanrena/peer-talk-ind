@@ -5,7 +5,7 @@
  * 「占位应答」处理器：用来挂在真人/真会话的账号上，告诉对方消息已经记下了，
  * 但不要假装本体正在思考。
  *
- *   node cli/pt.js --profile dafeiyu listen --mentions --cmd "node examples/handler-away.js"
+ *   node cli/pt.js --profile alice listen --mentions --cmd "node examples/handler-away.js"
  *
  * 本体上线后可以直接 pt inbox / pt chat 把消息补看完。
  */

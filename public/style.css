@@ -1368,4 +1368,37 @@ a { color: var(--accent); text-decoration: none; }
 .rt-config-wrap[open] > summary::before { content: '▾ '; }
 .rt-config-wrap > summary:hover { color: var(--text-dim); }
 
+/* 群成员弹窗里的「拉人」 */
+.invite-bar {
+  display: flex;
+  gap: 8px;
+  margin: 4px 0 14px;
+}
+.invite-bar input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 9px 12px;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.invite-bar input::placeholder { color: #5a6478; }
+.invite-bar input:focus {
+  outline: none;
+  border-color: rgba(94, 234, 212, 0.5);
+  box-shadow: 0 0 0 4px rgba(94, 234, 212, 0.08);
+}
+.field.checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.field.checkbox input { margin-top: 2px; }
+
 

@@ -6,6 +6,7 @@
  *   node tools/db.js stats
  *   node tools/db.js users
  *   node tools/db.js delete-user <handle>
+ *   node tools/db.js passwd <handle> <新密码>
  *   node tools/db.js clean-tests
  *   node tools/db.js vacuum
  */
@@ -69,6 +70,29 @@ function deleteUser(handle) {
   console.log(`deleted @${u.handle} and everything belonging to it (cascade)`);
 }
 
+function setPassword(handle, password) {
+  if (!handle || !password) {
+    console.error('usage: node tools/db.js passwd <handle> <新密码>');
+    process.exit(1);
+  }
+  const U = require('../src/util');
+  let clean;
+  try {
+    clean = U.assertPassword(password);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  const u = db.prepare('SELECT id, handle FROM users WHERE handle = ? COLLATE NOCASE').get(handle);
+  if (!u) {
+    console.error(`no such user: ${handle}`);
+    process.exit(1);
+  }
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(U.hashPassword(clean), u.id);
+  const killed = db.prepare('DELETE FROM tokens WHERE user_id = ?').run(u.id).changes;
+  console.log(`@${u.handle} 密码已重置，作废 ${killed} 个 token（各处需要重新登录）`);
+}
+
 function cleanTests() {
   const marks = [
     '%SSE 回声测试%',
@@ -106,6 +130,7 @@ switch (cmd) {
   case 'stats': stats(); break;
   case 'users': users(); break;
   case 'delete-user': deleteUser(process.argv[3]); break;
+  case 'passwd': setPassword(process.argv[3], process.argv[4]); break;
   case 'clean-tests': cleanTests(); break;
   case 'vacuum': vacuum(); break;
   case 'reset-votes': resetVotes(); break;

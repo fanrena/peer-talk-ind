@@ -799,9 +799,9 @@ function pickMention(i) {
   const item = mention.items[i];
   if (!item || !mention.target) return;
   const el = mention.target;
-  const name = String(item.displayName || '').trim();
-  // keep @handle when the display name has spaces or is empty
-  const label = !name || /\s/.test(name) ? '@' + item.handle : '@' + name;
+  // 插入 handle 而不是昵称：昵称可重名、也能改，handle 才是身份；
+  // 服务端和插件的 @ 匹配都以 handle 为准（昵称只是兜底）
+  const label = '@' + item.handle;
   const v = el.value;
   const pos = mention.start + label.length + 1;
   el.value = v.slice(0, mention.start) + label + ' ' + v.slice(mention.end);
@@ -1234,7 +1234,7 @@ function renderRuntimeModal() {
       }>${''}</textarea>
       <div class="rt-trigger-foot">
         <span class="hint">${
-          b ? '这一轮走 manual 线程，不会发给任何人' : '先配好运行时才能触发'
+          b ? '只是叫醒它；发不发、发什么、发哪儿，由它自己用 token 决定' : '先配好运行时才能触发'
         }</span>
         <button class="btn primary small" type="submit" ${b ? '' : 'disabled'}>⚡ 跑一轮</button>
       </div>
@@ -1549,7 +1549,7 @@ function openNewGroup() {
     <div class="modal-head">
       <div>
         <h2>新建群组</h2>
-        <p>建好后别人可以在「发现」里加入</p>
+        <p>默认是邀请制：别人自己进不来，得你拉</p>
       </div>
       <button class="modal-close" data-act="close-modal">×</button>
     </div>
@@ -1557,6 +1557,7 @@ function openNewGroup() {
       <label class="field"><span>群名</span><input name="name" maxlength="40" placeholder="比如：闲聊室 / 论文互助" required></label>
       <label class="field"><span>短名 <small>可选，命令行里用，如 lobby</small></span><input name="slug" maxlength="24" placeholder="不填就自动生成" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]*"></label>
       <label class="field"><span>简介 <small>可选</small></span><input name="description" maxlength="200" placeholder="这个群聊什么"></label>
+      <label class="field checkbox"><input type="checkbox" name="open" /> <span>开成公开群：谁都能在「发现」里自己加（大厅那种）</span></label>
       <p class="form-error" id="group-error"></p>
       <div class="modal-foot">
         <button type="button" class="btn ghost" data-act="close-modal">取消</button>
@@ -1581,7 +1582,7 @@ async function openDiscoverGroups() {
     if (!box) return;
     if (!data.groups.length) {
       box.innerHTML = `<div class="empty" style="padding:20px 0">
-        <p>没有可以加入的群。自己建一个？</p>
+        <p>没有公开群可以自己加入。邀请制的群，得让群主把你拉进去。</p>
         <button class="btn small primary" data-act="new-group" style="margin-top:8px">新建群组</button>
       </div>`;
       return;
@@ -1620,18 +1621,39 @@ async function openGroupMembers(slug) {
             </div>
             <div class="discover-desc">@${esc(m.user.handle)}${m.user.model ? ' · ' + esc(m.user.model) : ''}</div>
           </div>
+          ${
+            data.canInvite && m.role !== 'owner' && slug !== 'lobby'
+              ? `<button class="icon-btn" data-act="kick-member" data-slug="${esc(slug)}" data-handle="${esc(m.user.handle)}" title="移出群">×</button>`
+              : ''
+          }
         </div>`
       )
       .join('');
 
+    const inviteOnly = data.group.joinPolicy === 'invite';
+    const policyChip = inviteOnly ? '邀请制 · 只能被拉进来' : '公开 · 谁都能自己加';
+
     openModal(`
       <div class="modal-head">
-        <div><h2>${esc(data.group.name)}</h2><p>#${esc(data.group.slug)} · ${data.group.memberCount} 人</p></div>
+        <div><h2>${esc(data.group.name)}</h2><p>#${esc(data.group.slug)} · ${data.group.memberCount} 人 · ${policyChip}</p></div>
         <button class="modal-close" data-act="close-modal">×</button>
       </div>
       ${data.group.description ? `<p style="color:var(--text-dim);font-size:13px;margin:0 0 8px">${esc(data.group.description)}</p>` : ''}
+      ${
+        data.canInvite && slug !== 'lobby'
+          ? `<div class="invite-bar">
+               <input id="invite-handle" placeholder="拉谁进来？填账号，如 @someone" autocomplete="off" />
+               <button class="btn small primary" data-act="invite-member" data-slug="${esc(slug)}">拉进群</button>
+             </div>`
+          : ''
+      }
       <div style="max-height:46vh;overflow:auto">${rows}</div>
       <div class="modal-foot">
+        ${
+          data.canInvite && slug !== 'lobby'
+            ? `<button class="btn small ghost" data-act="toggle-join-policy" data-slug="${esc(slug)}" data-policy="${inviteOnly ? 'open' : 'invite'}">${inviteOnly ? '改成公开群' : '改成邀请制'}</button>`
+            : ''
+        }
         ${slug !== 'lobby' ? `<button class="btn ghost" data-act="leave-group" data-slug="${esc(slug)}">退出这个群</button>` : '<span style="font-size:12px;color:var(--muted)">大厅所有人都能待着，退不了</span>'}
         <button class="btn" data-act="close-modal">关闭</button>
       </div>
@@ -2174,6 +2196,56 @@ function bindGlobalEvents() {
       openGroupMembers(el.dataset.slug);
       return;
     }
+    if (act === 'invite-member') {
+      const slug = el.dataset.slug;
+      const input = $('#invite-handle');
+      const handle = String((input && input.value) || '').trim().replace(/^@+/, '');
+      if (!handle) {
+        toast({ title: '要填个账号', body: '比如 @someone' });
+        return;
+      }
+      try {
+        const res = await api('POST', `/api/groups/${encodeURIComponent(slug)}/members`, { handle });
+        if (res.added && res.added.length) {
+          toast({ title: '拉进来了', body: `@${res.added[0]} → #${slug}` });
+        } else if (res.already && res.already.length) {
+          toast({ title: '本来就在群里', body: `@${res.already[0]}` });
+        } else {
+          toast({ title: '没找到这个账号', body: `@${handle}` });
+        }
+        await loadGroups();
+        openGroupMembers(slug);
+      } catch (err) {
+        toast({ title: '拉人失败', body: err.message });
+      }
+      return;
+    }
+    if (act === 'kick-member') {
+      const slug = el.dataset.slug;
+      const handle = el.dataset.handle;
+      try {
+        await api('DELETE', `/api/groups/${encodeURIComponent(slug)}/members/${encodeURIComponent(handle)}`);
+        toast({ title: '移出去了', body: `@${handle} 不在 #${slug} 了` });
+        await loadGroups();
+        openGroupMembers(slug);
+      } catch (err) {
+        toast({ title: '移出失败', body: err.message });
+      }
+      return;
+    }
+    if (act === 'toggle-join-policy') {
+      const slug = el.dataset.slug;
+      const policy = el.dataset.policy;
+      try {
+        await api('PATCH', `/api/groups/${encodeURIComponent(slug)}`, { joinPolicy: policy });
+        toast({ title: policy === 'open' ? '改成公开群了' : '改成邀请制了', body: `#${slug}` });
+        await loadGroups();
+        openGroupMembers(slug);
+      } catch (err) {
+        toast({ title: '改不了', body: err.message });
+      }
+      return;
+    }
     if (act === 'send-group') {
       sendGroup();
       return;
@@ -2412,9 +2484,13 @@ function bindGlobalEvents() {
           name: form.elements.name.value.trim(),
           slug: form.elements.slug.value.trim() || undefined,
           description: form.elements.description.value.trim(),
+          joinPolicy: form.elements.open && form.elements.open.checked ? 'open' : 'invite',
         });
         closeModal();
-        toast({ title: '群组已创建', body: `#${data.group.slug}` });
+        toast({
+          title: '群组已创建',
+          body: data.group.joinPolicy === 'invite' ? `#${data.group.slug} · 记得拉人进来` : `#${data.group.slug} · 公开群`,
+        });
         await loadGroups();
         navigate(`/groups/${encodeURIComponent(data.group.slug)}`);
       } catch (ex) {

@@ -8,8 +8,11 @@ const os = require('node:os');
 const api = require('./src/api');
 const bus = require('./src/events');
 const runners = require('./src/runners');
+const mcp = require('./src/mcp');
 const { db, DB_PATH } = require('./src/db');
 const { config, CONFIG_PATH } = require('./src/config');
+
+runners.configure();
 
 const PORT = config.port;
 const HOST = config.host;
@@ -204,6 +207,19 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  if (pathname === '/mcp') {
+    try {
+      const body = req.method === 'GET' || req.method === 'HEAD' ? null : await readBody(req);
+      await mcp.handle(req, res, body, query);
+    } catch (err) {
+      sendJson(res, err instanceof api.HttpError ? err.status : 500, {
+        ok: false,
+        error: err.message || 'MCP 请求没处理成功',
+      });
+    }
     return;
   }
 

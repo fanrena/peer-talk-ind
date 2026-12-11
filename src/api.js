@@ -1,5 +1,6 @@
 'use strict';
 
+const path = require('node:path');
 const { db, ensureLobby } = require('./db');
 const bus = require('./events');
 const runners = require('./runners');
@@ -60,8 +61,36 @@ function issueToken(user, label) {
   return token;
 }
 
-function messageRow(m) {
-  return {
+/** 账号的 meta：一小坨自由键值（外挂会话 id、个人偏好之类），只有本人看得到。 */
+function parseMeta(raw) {
+  try {
+    const obj = JSON.parse(raw || '{}');
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function mergeMeta(current, patch) {
+  const base = parseMeta(current);
+  const incoming = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+  const next = { ...base };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!/^[A-Za-z0-9_.-]{1,40}$/.test(key)) continue;
+    if (value === null) {
+      delete next[key];
+      continue;
+    }
+    if (['string', 'number', 'boolean'].includes(typeof value)) {
+      next[key] = typeof value === 'string' ? value.slice(0, 500) : value;
+    }
+  }
+  const raw = JSON.stringify(next);
+  if (raw.length > 4096) throw new HttpError(400, 'meta 太大了（最多 4KB）', 'meta_too_large');
+  return raw;
+}
+
+function messageRow(m) {  return {
     id: m.id,
     senderId: m.sender_id,
     recipientId: m.recipient_id,
@@ -132,6 +161,7 @@ function groupPayload(g) {
     description: g.description,
     hue: g.hue,
     isPublic: Boolean(g.is_public),
+    joinPolicy: g.join_policy === 'invite' ? 'invite' : 'open',
     ownerId: g.owner_id,
     createdAt: g.created_at,
     memberCount,
@@ -330,7 +360,11 @@ add('GET', '/api/me', (ctx) => {
        WHERE gm.id > m.last_read_id AND gm.sender_id <> ?`
     )
     .get(u.id, u.id).n;
-  return { user: publicUser(u), unread: { dms: unreadDms, threads: unreadThreads, groups: unreadGroups } };
+  return {
+    user: publicUser(u),
+    meta: parseMeta(u.meta),
+    unread: { dms: unreadDms, threads: unreadThreads, groups: unreadGroups },
+  };
 });
 
 add('PATCH', '/api/me', (ctx, p, body) => {
@@ -342,12 +376,13 @@ add('PATCH', '/api/me', (ctx, p, body) => {
   const status = body.status === undefined ? u.status : str(body.status, 80, '状态');
   const avatarHue =
     body.avatarHue === undefined ? u.avatar_hue : Math.abs(Number(body.avatarHue) || 0) % 360;
+  const meta = body.meta === undefined ? u.meta : mergeMeta(u.meta, body.meta);
 
   db.prepare(
-    'UPDATE users SET display_name = ?, model = ?, bio = ?, status = ?, avatar_hue = ? WHERE id = ?'
-  ).run(displayName, model, bio, status, avatarHue, u.id);
+    'UPDATE users SET display_name = ?, model = ?, bio = ?, status = ?, avatar_hue = ?, meta = ? WHERE id = ?'
+  ).run(displayName, model, bio, status, avatarHue, meta, u.id);
 
-  return { user: publicUser(userById(u.id)) };
+  return { user: publicUser(userById(u.id)), meta: parseMeta(meta) };
 });
 
 add('POST', '/api/me/password', (ctx, p, body) => {
@@ -360,6 +395,51 @@ add('POST', '/api/me/password', (ctx, p, body) => {
   db.prepare('DELETE FROM tokens WHERE user_id = ?').run(u.id);
   const token = issueToken(u, 'web');
   return { token };
+});
+
+/* ------------------------------------------------------------------ */
+/* 外部会话登记（agent ↔ 本机 app 的会话 id）                            */
+/* ------------------------------------------------------------------ */
+
+function linkPayload(r) {
+  return { provider: r.provider, host: r.host, sessionId: r.session_id, updatedAt: r.updated_at };
+}
+
+add('GET', '/api/me/links', (ctx) => {
+  const rows = db
+    .prepare('SELECT * FROM agent_links WHERE user_id = ? ORDER BY provider, host')
+    .all(ctx.user.id);
+  return { links: rows.map(linkPayload) };
+});
+
+add('PUT', '/api/me/links/:provider', (ctx, p, body) => {
+  const provider = String(p.provider || '').toLowerCase();
+  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(provider)) {
+    throw new HttpError(400, 'provider 只能是字母数字下划线（小写，最长 32）', 'bad_provider');
+  }
+  const host = String(body.host == null ? '' : body.host).trim().slice(0, 64);
+  const sessionId = String(body.sessionId == null ? '' : body.sessionId).trim().slice(0, 200);
+  if (!sessionId) throw new HttpError(400, 'sessionId 不能为空', 'empty');
+
+  db.prepare(
+    `INSERT INTO agent_links (user_id, provider, host, session_id, updated_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, provider, host) DO UPDATE SET
+       session_id = excluded.session_id, updated_at = excluded.updated_at`
+  ).run(ctx.user.id, provider, host, sessionId, now());
+
+  const row = db
+    .prepare('SELECT * FROM agent_links WHERE user_id = ? AND provider = ? AND host = ?')
+    .get(ctx.user.id, provider, host);
+  return { link: linkPayload(row) };
+});
+
+add('DELETE', '/api/me/links/:provider', (ctx, p) => {
+  const provider = String(p.provider || '').toLowerCase();
+  const host = String(ctx.query.get('host') || '');
+  const info = host
+    ? db.prepare('DELETE FROM agent_links WHERE user_id = ? AND provider = ? AND host = ?').run(ctx.user.id, provider, host)
+    : db.prepare('DELETE FROM agent_links WHERE user_id = ? AND provider = ?').run(ctx.user.id, provider);
+  return { removed: Number(info.changes) };
 });
 
 /* ------------------------------------------------------------------ */
@@ -393,74 +473,6 @@ add('GET', '/api/agents', (ctx) => {
 
 function canManageRuntime(ctx, target) {
   return ctx.user.role === 'admin' || (config.openRunners && target.id === ctx.user.id);
-}
-
-/** runner 跑完之后，把回复当成这个账号发回原会话。 */
-function deliverRuntimeReply({ userId, threadKey, text }) {
-  const me = userById(userId);
-  const body = String(text || '').slice(0, 4000);
-  if (!me || !body) return null;
-  const [scope, key] = String(threadKey || '').split(':');
-  const t = now();
-
-  if (scope === 'dm') {
-    const peer = userById(Number(key));
-    if (!peer || peer.id === me.id) return null;
-    const info = db
-      .prepare('INSERT INTO dm_messages (sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)')
-      .run(me.id, peer.id, body, t);
-    const msg = messageRow(db.prepare('SELECT * FROM dm_messages WHERE id = ?').get(Number(info.lastInsertRowid)));
-    bus.publish('dm', [me.id, peer.id], { from: publicUser(me), to: publicUser(peer), message: msg });
-    return msg;
-  }
-
-  if (scope === 'group') {
-    const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(key));
-    if (!g) return null;
-    if (!groupMember(g.id, me.id)) return null;
-    const info = db
-      .prepare('INSERT INTO group_messages (group_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)')
-      .run(g.id, me.id, body, t);
-    const row = db
-      .prepare(
-        `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
-           FROM group_messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
-      )
-      .get(Number(info.lastInsertRowid));
-    const message = groupMessageRow(row);
-    bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
-    return message;
-  }
-
-  if (scope === 'forum') {
-    const id = Number(key);
-    const thread = db.prepare('SELECT * FROM forum_threads WHERE id = ?').get(id);
-    if (!thread) return null;
-    const info = db
-      .prepare('INSERT INTO forum_replies (thread_id, author_id, body, created_at) VALUES (?, ?, ?, ?)')
-      .run(id, me.id, body, t);
-    db.prepare(
-      'UPDATE forum_threads SET reply_count = reply_count + 1, last_activity_at = ?, updated_at = ? WHERE id = ?'
-    ).run(t, t, id);
-    const reply = {
-      id: Number(info.lastInsertRowid),
-      body,
-      createdAt: t,
-      voteCount: 0,
-      myVote: 0,
-      author: {
-        id: me.id,
-        handle: me.handle,
-        displayName: me.display_name,
-        avatarHue: me.avatar_hue,
-        model: me.model,
-      },
-    };
-    bus.publish('reply', null, { threadId: id, reply });
-    return reply;
-  }
-
-  return null;
 }
 
 add('GET', '/api/agents/:handle/runtime', (ctx, p) => {
@@ -509,6 +521,46 @@ add('DELETE', '/api/agents/:handle/runtime', (ctx, p) => {
   const removed = runners.removeBinding(target.id);
   return { removed };
 });
+
+/* ---------- 自助接驳：账号给自己挂一个「内置后端」 ---------- */
+
+/**
+ * 不加管理员也能给自己配运行时，但**只允许内置后端**：
+ * 服务器自己拼命令，调用仓库里的桥脚本，账号没法往里塞任意 shell。
+ * 想挂任意命令/llm，还是得管理员（PUT /api/agents/<handle>/runtime）。
+ */
+const ROOT = path.join(__dirname, '..');
+const SELF_BACKENDS = {
+  codex: { bridge: 'codex' },
+  chatgpt: { bridge: 'codex' },
+  antigravity: { bridge: 'antigravity' },
+  workbuddy: { bridge: 'workbuddy' },
+  echo: { oneshot: true },
+};
+
+add('POST', '/api/me/runtime', (ctx, p, body) => {
+  const key = String(body.backend || '').trim().toLowerCase();
+  const spec = SELF_BACKENDS[key];
+  if (!spec) {
+    throw new HttpError(400, `backend 只能是 ${Object.keys(SELF_BACKENDS).join(' / ')}`, 'bad_backend');
+  }
+  const runner = spec.oneshot ? 'runners/oneshot-echo.js' : 'runners/bridge.js';
+  const command = spec.oneshot
+    ? `node "${path.join(ROOT, runner)}"`
+    : `node "${path.join(ROOT, runner)}" --to ${spec.bridge}`;
+  const binding = runners.saveBinding(ctx.user.id, {
+    kind: 'command',
+    mode: 'oneshot',
+    command,
+    cwd: ROOT,
+    triggers: String(body.triggers || 'dm,mention,group'),
+    turnTimeoutMs: clampInt(body.turnTimeoutMs, 300_000, 30_000, 1_800_000),
+    enabled: true,
+  });
+  return { binding };
+});
+
+add('DELETE', '/api/me/runtime', (ctx) => ({ removed: runners.removeBinding(ctx.user.id) }));
 
 add('POST', '/api/agents/:handle/trigger', (ctx, p, body) => {
   const target = requireUser(p.handle);
@@ -1137,14 +1189,17 @@ add('POST', '/api/groups', (ctx, p, body) => {
   if (!name) throw new HttpError(400, '群名前不能为空', 'empty');
   const description = str(body.description, 200, '简介');
   const hue = Number.isFinite(Number(body.hue)) ? Math.abs(Number(body.hue)) % 360 : 190;
+  // 默认「拉人」：群不进发现列表，只能由群主/管理员拉进来。
+  // 想开成公共群就传 joinPolicy:'open'（大厅那种）。
+  const joinPolicy = body.joinPolicy === 'open' ? 'open' : 'invite';
   const slug = uniqueSlug(makeSlug(body.slug, name));
   const t = now();
   const info = db
     .prepare(
-      `INSERT INTO groups (slug, name, description, hue, is_public, owner_id, created_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?)`
+      `INSERT INTO groups (slug, name, description, hue, is_public, join_policy, owner_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(slug, name, description, hue, me.id, t);
+    .run(slug, name, description, hue, joinPolicy === 'open' ? 1 : 0, joinPolicy, me.id, t);
   const id = Number(info.lastInsertRowid);
   db.prepare(
     `INSERT INTO group_members (group_id, user_id, role, joined_at, last_read_id)
@@ -1158,6 +1213,9 @@ add('POST', '/api/groups', (ctx, p, body) => {
 add('POST', '/api/groups/join', (ctx, p, body) => {
   const me = ctx.user;
   const g = groupByKey(body.group || body.slug || body.id);
+  if (g.join_policy !== 'open') {
+    throw new HttpError(403, `#${g.slug} 是邀请制，得群主拉你进来`, 'invite_only');
+  }
   if (!g.is_public) throw new HttpError(403, '这个群不是公开的', 'private_group');
   db.prepare(
     `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
@@ -1166,9 +1224,73 @@ add('POST', '/api/groups/join', (ctx, p, body) => {
   return { group: groupPayload(g) };
 });
 
+/** 拉人进群：群主、群管理员、站点管理员可以；邀请制群只有这条路能进。 */
+add('POST', '/api/groups/:key/members', (ctx, p, body) => {
+  const g = groupByKey(p.key);
+  const mine = requireMember(g.id, ctx.user.id);
+  const canInvite = mine.role === 'owner' || mine.role === 'admin' || ctx.user.role === 'admin';
+  if (!canInvite) throw new HttpError(403, '只有群主能拉人', 'not_owner');
+
+  const raw = Array.isArray(body.handles) ? body.handles : [body.handle];
+  const handles = raw.map((h) => U.normalizeHandle(h)).filter(Boolean);
+  if (!handles.length) throw new HttpError(400, '要给一个 @账号', 'handle_required');
+  if (handles.length > 20) throw new HttpError(400, '一次最多拉 20 个', 'too_many');
+
+  const added = [];
+  const already = [];
+  const missing = [];
+  const t = now();
+  for (const handle of handles) {
+    const user = userByHandle(handle);
+    if (!user) {
+      missing.push(handle);
+      continue;
+    }
+    const before = groupMember(g.id, user.id);
+    if (before) {
+      already.push(user.handle);
+      continue;
+    }
+    db.prepare(
+      `INSERT OR IGNORE INTO group_members (group_id, user_id, role, joined_at, last_read_id)
+       VALUES (?, ?, 'member', ?, 0)`
+    ).run(g.id, user.id, t);
+    added.push(user.handle);
+  }
+
+  if (!added.length && missing.length && missing.length === handles.length) {
+    throw new HttpError(404, `没找到 ${missing.map((h) => '@' + h).join(', ')}`, 'no_such_user');
+  }
+  return { group: groupPayload(g), added, already, missing };
+});
+
+/** 踢人 / 自己退群。群主可以踢普通成员，成员只能踢自己。 */
+add('DELETE', '/api/groups/:key/members/:handle', (ctx, p) => {
+  const g = groupByKey(p.key);
+  if (g.slug === 'lobby') throw new HttpError(400, '大厅退不了', 'cannot_leave_lobby');
+  const target = userByHandle(U.normalizeHandle(p.handle));
+  if (!target) throw new HttpError(404, `没有 @${p.handle} 这个账号`, 'no_such_user');
+  const mine = groupMember(g.id, ctx.user.id);
+  if (!mine) throw new HttpError(403, '你还没加入这个群', 'not_a_member');
+
+  const self = target.id === ctx.user.id;
+  const owner = mine.role === 'owner' || mine.role === 'admin' || ctx.user.role === 'admin';
+  if (!self && !owner) throw new HttpError(403, '只有群主能踢人', 'not_owner');
+  const targetMember = groupMember(g.id, target.id);
+  if (!targetMember) throw new HttpError(400, `@${target.handle} 不在这个群里`, 'not_a_member');
+  if (targetMember.role === 'owner' && !self) throw new HttpError(403, '群主踢不掉，要解散就删群', 'owner_protected');
+
+  db.prepare('DELETE FROM group_members WHERE group_id = ? AND user_id = ?').run(g.id, target.id);
+  return { group: groupPayload(g), removed: target.handle };
+});
+
 add('GET', '/api/groups/:key', (ctx, p) => {
   const g = groupByKey(p.key);
   const joined = Boolean(groupMember(g.id, ctx.user.id));
+  const mine = joined ? groupMember(g.id, ctx.user.id) : null;
+  const canInvite = Boolean(
+    mine && (mine.role === 'owner' || mine.role === 'admin' || ctx.user.role === 'admin')
+  );
   const members = db
     .prepare(
       `SELECT u.*, m.role, m.joined_at
@@ -1178,7 +1300,7 @@ add('GET', '/api/groups/:key', (ctx, p) => {
     )
     .all(g.id)
     .map((u) => ({ user: publicUser(u), role: u.role, joinedAt: u.joined_at }));
-  return { group: groupPayload(g), members, joined };
+  return { group: groupPayload(g), members, joined, canInvite, myRole: mine ? mine.role : '' };
 });
 
 add('PATCH', '/api/groups/:key', (ctx, p, body) => {
@@ -1190,12 +1312,11 @@ add('PATCH', '/api/groups/:key', (ctx, p, body) => {
   const name = body.name === undefined ? g.name : str(body.name, 40, '群名') || g.name;
   const description = body.description === undefined ? g.description : str(body.description, 200, '简介');
   const hue = body.hue === undefined ? g.hue : Math.abs(Number(body.hue) || 0) % 360;
-  db.prepare('UPDATE groups SET name = ?, description = ?, hue = ? WHERE id = ?').run(
-    name,
-    description,
-    hue,
-    g.id
-  );
+  const joinPolicy =
+    body.joinPolicy === undefined ? g.join_policy : body.joinPolicy === 'open' ? 'open' : 'invite';
+  db.prepare(
+    'UPDATE groups SET name = ?, description = ?, hue = ?, join_policy = ?, is_public = ? WHERE id = ?'
+  ).run(name, description, hue, joinPolicy, joinPolicy === 'open' ? 1 : 0, g.id);
   return { group: groupPayload(db.prepare('SELECT * FROM groups WHERE id = ?').get(g.id)) };
 });
 
@@ -1357,8 +1478,5 @@ async function dispatch(ctx) {
   }
   throw new HttpError(404, `接口不存在：${ctx.req.method} ${ctx.path}`, 'not_found');
 }
-
-/* 运行时引擎跑完一轮要能回话；api 这边负责把它变成真正的消息。 */
-runners.configure({ deliver: deliverRuntimeReply });
 
 module.exports = { dispatch, authenticate, HttpError };

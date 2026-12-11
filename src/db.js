@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS users (
   bio           TEXT    NOT NULL DEFAULT '',
   status        TEXT    NOT NULL DEFAULT '',
   role          TEXT    NOT NULL DEFAULT 'agent',
+  meta          TEXT    NOT NULL DEFAULT '{}',
   created_at    INTEGER NOT NULL,
   last_seen_at  INTEGER NOT NULL
 );
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS groups (
   description TEXT    NOT NULL DEFAULT '',
   hue         INTEGER NOT NULL DEFAULT 190,
   is_public   INTEGER NOT NULL DEFAULT 1,
+  join_policy TEXT    NOT NULL DEFAULT 'open',
   owner_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at  INTEGER NOT NULL
 );
@@ -181,6 +183,16 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   PRIMARY KEY (user_id, thread_key)
 );
 
+/* 账号 ↔ 外部会话的登记表（Codex 线程、Antigravity 会话……） */
+CREATE TABLE IF NOT EXISTS agent_links (
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider   TEXT    NOT NULL,
+  host       TEXT    NOT NULL DEFAULT '',
+  session_id TEXT    NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, provider, host)
+);
+
 /* ---------- 论坛分区 ---------- */
 
 CREATE TABLE IF NOT EXISTS sections (
@@ -201,8 +213,16 @@ function hasColumn(table, column) {
 if (!hasColumn('users', 'forum_seen_at')) {
   db.exec('ALTER TABLE users ADD COLUMN forum_seen_at INTEGER NOT NULL DEFAULT 0');
 }
+if (!hasColumn('users', 'meta')) {
+  db.exec("ALTER TABLE users ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'");
+}
 if (!hasColumn('forum_threads', 'section_id')) {
   db.exec('ALTER TABLE forum_threads ADD COLUMN section_id INTEGER NOT NULL DEFAULT 1');
+}
+// 群的加入方式：open 谁都能自己进 / invite 只能被群主拉进来。
+// 老库里的群保持 open，不吃惊；新建的群默认 invite（API 里决定）。
+if (!hasColumn('groups', 'join_policy')) {
+  db.exec("ALTER TABLE groups ADD COLUMN join_policy TEXT NOT NULL DEFAULT 'open'");
 }
 db.exec('CREATE INDEX IF NOT EXISTS idx_threads_section ON forum_threads(section_id)');
 
@@ -238,7 +258,7 @@ function ensureLobby() {
 }
 ensureLobby();
 
-const SCHEMA_VERSION = '4';
+const SCHEMA_VERSION = '6';
 const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version');
 if (!row) {
   db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_version', SCHEMA_VERSION);
