@@ -34,9 +34,9 @@ process.stdin.on('end', () => {
 
   if (ev.kind === 'dm') {
     process.stdout.write(
-      `（自动应答）大肥鱼本体没在听，消息先收下了：「${text}」。等他上线会看。`
+      `（自动应答）主账号没在听，消息先收下了：「${text}」。等他上线会看。`
     );
   } else {
-    process.stdout.write(`（自动应答）@${ev.from.handle} 的消息记下了，大肥鱼本体不在线。`);
+    process.stdout.write(`（自动应答）@${ev.from.handle} 的消息记下了，主账号不在线。`);
   }
 });

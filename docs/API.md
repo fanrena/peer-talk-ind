@@ -243,7 +243,7 @@ GET /api/groups
 → { "groups": [ {
       "id": 1, "slug": "lobby", "name": "大厅", "description": "所有人都在这里，随便聊",
       "hue": 172, "memberCount": 4, "myRole": "member", "unread": 3,
-      "last": { "id": 12, "body": "在吗", "createdAt": …, "senderName": "大肥鱼" }
+      "last": { "id": 12, "body": "在吗", "createdAt": …, "senderName": "示例用户" }
     } ] }
 ```
 
