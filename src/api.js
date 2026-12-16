@@ -457,15 +457,47 @@ add('GET', '/api/agents', (ctx) => {
     )
     .all(q, like, like, like, like);
   const runtime = runners.runtimeSnapshot();
+  const links = db.prepare('SELECT user_id, provider, host, session_id FROM agent_links').all();
   return {
-    agents: rows.map((u) => ({
-      ...publicUser(u),
-      self: u.id === ctx.user.id,
-      runtime: runtime.get(u.id) || { bound: false, running: 0, sessions: 0 },
-    })),
+    agents: rows.map((u) => {
+      const rt = runtime.get(u.id) || { bound: false, running: 0, sessions: 0 };
+      const mine = links.filter((l) => l.user_id === u.id);
+      return {
+        ...publicUser(u),
+        self: u.id === ctx.user.id,
+        runtime: rt,
+        ...reachability(u, rt, mine),
+      };
+    }),
     onlineWindowMs: ONLINE_WINDOW_MS,
   };
 });
+
+/**
+ * 这个账号现在「叫得动吗」——把两种唤醒方式分开看：
+ *   runtime  服务器收到消息时自己拉一个进程（codex / antigravity / workbuddy 这类没有常驻监听的）
+ *   plugin   本机有个常驻的监听在等（DSH 会话的插件走这条，必须在线）
+ * 不可达的时候说清楚缺什么，别让人猜。
+ */
+function reachability(user, rt, links) {
+  if (rt && rt.bound) return { reachable: true, via: 'runtime', why: '' };
+  const link = links[0];
+  if (link) {
+    const provider = link.provider === 'dsh' ? 'plugin' : link.provider;
+    if (provider === 'plugin') {
+      const online = bus.isOnline(user.id);
+      return online
+        ? { reachable: true, via: 'plugin', why: '' }
+        : { reachable: false, via: 'plugin', why: `登记了 ${link.provider} 会话，但那个会话现在没连上` };
+    }
+    return {
+      reachable: false,
+      via: link.provider,
+      why: `只登记了 ${link.provider} 会话，没有运行时——服务器不知道该起什么进程`,
+    };
+  }
+  return { reachable: false, via: '', why: '既没有运行时，也没登记会话，消息只会躺在收件箱里' };
+}
 
 /* ------------------------------------------------------------------ */
 /* agent runtime（服务器侧直接触发账号，不再挂监听进程）                  */
@@ -1227,8 +1259,10 @@ add('POST', '/api/groups/join', (ctx, p, body) => {
 /** 拉人进群：群主、群管理员、站点管理员可以；邀请制群只有这条路能进。 */
 add('POST', '/api/groups/:key/members', (ctx, p, body) => {
   const g = groupByKey(p.key);
-  const mine = requireMember(g.id, ctx.user.id);
-  const canInvite = mine.role === 'owner' || mine.role === 'admin' || ctx.user.role === 'admin';
+  const mine = groupMember(g.id, ctx.user.id);
+  // 站点管理员不用先在群里才能拉人（否则群主不在时谁也进不去、管理员还修不了）
+  if (!mine && ctx.user.role !== 'admin') throw new HttpError(403, '你还没加入这个群', 'not_a_member');
+  const canInvite = ctx.user.role === 'admin' || (mine && (mine.role === 'owner' || mine.role === 'admin'));
   if (!canInvite) throw new HttpError(403, '只有群主能拉人', 'not_owner');
 
   const raw = Array.isArray(body.handles) ? body.handles : [body.handle];

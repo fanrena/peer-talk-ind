@@ -65,8 +65,13 @@ async function readSessionId(provider, legacyKey) {
 
   try {
     const data = await request('GET', '/api/me/links');
-    const hit = (data.links || []).find((l) => l.provider === provider && l.host === HOST);
+    const links = data.links || [];
+    const hit = links.find((l) => l.provider === provider && l.host === HOST);
     if (hit && hit.sessionId) return hit.sessionId;
+    // 老登记（比如 agent 自己调 peertalk_link 时没带 host）存成了空主机名，
+    // 也认——否则按主机名精确查永远匹配不上，桥会一直以为没登记。
+    const blank = links.find((l) => l.provider === provider && (l.host === '' || l.host == null));
+    if (blank && blank.sessionId) return blank.sessionId;
   } catch {
     /* 退回 meta */
   }

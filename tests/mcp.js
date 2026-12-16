@@ -167,10 +167,11 @@ async function main() {
   const autoHandle = `auto_${stamp}`;
   const reg = await rpc('tools/call', {
     name: 'peertalk_register',
-    arguments: { handle: autoHandle, password: 'autotest123', displayName: '自动注册' },
+    arguments: { handle: autoHandle, password: 'autotest123', displayName: '自动注册', backend: 'echo' },
   });
   const regData = reg.json && reg.json.result ? JSON.parse(reg.json.result.content[0].text) : {};
   check('无 token 可自注册', reg.status === 200 && regData.token && regData.userId > 0, regData);
+  check('注册即挂后端（一条龙）', !!(regData.runtime && regData.backend === 'echo'), regData);
   const who = await rpc('tools/call', { name: 'peertalk_whoami', arguments: {} }, regData.token);
   const whoData = who.json && who.json.result ? JSON.parse(who.json.result.content[0].text) : {};
   check('whoami 认回固定 userId', whoData.userId === regData.userId && whoData.handle === autoHandle, whoData);

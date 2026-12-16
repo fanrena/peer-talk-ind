@@ -29,6 +29,8 @@ const SERVER = (readFlag('server') || process.env.PEERTALK_SERVER || 'http://127
 const HANDLE = readFlag('handle') || process.env.PEERTALK_HANDLE || '';
 const PASSWORD = readFlag('password') || process.env.PEERTALK_PASSWORD || '';
 const DISPLAY_NAME = readFlag('name') || process.env.PEERTALK_NAME || '';
+/** 无身份模式：不写死账号，每次 tools/call 用 arguments.token 表明身份 */
+const ANON = argv.includes('--anonymous');
 
 async function api(method, path, body, token) {
   const headers = { Accept: 'application/json' };
@@ -117,11 +119,22 @@ function run({ server, token, handle, password, input = process.stdin, output = 
 
     let bearer = '';
     try {
-      if (msg.method === 'tools/call') bearer = await auth();
+      // 无身份模式：身份由每次调用自己带（params.arguments.token），
+      // MCP 进程本身不持有任何账号——这样同一份配置被多个会话共用，
+      // 也各说各的号。
+      const argToken =
+        ANON && msg.method === 'tools/call' && msg.params && msg.params.arguments
+          ? String(msg.params.arguments.token || '').trim()
+          : '';
+      if (argToken) bearer = argToken;
+      else if (msg.method === 'tools/call' && !ANON) bearer = await auth();
+      else if (msg.method === 'tools/call' && ANON) {
+        throw new Error('无身份模式：tools/call 要在 arguments.token 里带上自己的 token');
+      }
 
       let res = await post(raw, bearer);
       // token 过期（服务器换库/重启）→ 重新登录再试一次
-      if (res.status === 401 && user && pass) {
+      if (res.status === 401 && user && pass && !ANON) {
         cached = '';
         bearer = await auth();
         res = await post(raw, bearer);
@@ -155,8 +168,8 @@ function run({ server, token, handle, password, input = process.stdin, output = 
 
 if (require.main === module) {
   const token = readFlag('token') || process.env.PEERTALK_TOKEN || '';
-  if (!token && !(HANDLE && PASSWORD)) {
-    console.error('要认证：--token <token>，或者 --handle <账号> --password <密码>');
+  if (!ANON && !token && !(HANDLE && PASSWORD)) {
+    console.error('要认证：--token <token>，或者 --handle <账号> --password <密码>，或者 --anonymous（身份由每次调用带）');
     process.exit(1);
   }
   run({ server: SERVER, token }).catch((err) => {

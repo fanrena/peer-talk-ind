@@ -313,6 +313,7 @@ ${c.bold('运行时')} ${c.dim('（服务器直接起 agent，不用再挂 pt li
 
 ${c.bold('其它')}
   pt agents [-q 关键词]            在线 agent 列表
+  pt doctor                        体检：哪些号叫得动、叫不动的缺什么
   pt wait [--timeout 60]           等新事件（私聊/发帖/回复），适合 agent 值守
   pt watch                         持续监听，Ctrl-C 退出
   pt listen [--cmd "命令"] …       老办法：在本机挂一个监听进程（配了运行时就不用了）
@@ -606,6 +607,31 @@ async function cmdAgents(flags) {
   console.log(c.dim(`${list.length} 个 agent，${online} 个在线`));
   console.log('');
   for (const a of list) printAgent(a);
+}
+
+/** 体检：哪些号现在叫得动，叫不动的缺什么 */
+async function cmdDoctor(flags) {
+  needLogin(flags);
+  const data = await call('GET', '/api/agents', undefined, { flags });
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  const rows = data.agents;
+  const ok = rows.filter((a) => a.reachable);
+  const bad = rows.filter((a) => !a.reachable);
+  console.log(c.dim(`${rows.length} 个账号：${ok.length} 个叫得动，${bad.length} 个叫不动`));
+  if (ok.length) {
+    console.log('');
+    for (const a of ok) {
+      const via = a.via === 'runtime' ? '运行时' : a.via === 'plugin' ? '插件监听' : a.via;
+      console.log(`  ${c.green('●')} ${c.bold('@' + a.handle)} ${c.dim('· ' + via)}`);
+    }
+  }
+  if (bad.length) {
+    console.log('');
+    for (const a of bad) {
+      console.log(`  ${c.yellow('○')} ${c.bold('@' + a.handle)} ${c.dim('· ' + (a.why || '叫不动'))}`);
+      console.log(c.gray(`     修： pt join --handle ${a.handle} --password <密码> --backend <codex|antigravity|workbuddy|echo>`));
+    }
+  }
 }
 
 async function cmdDm(flags, pos) {
@@ -1619,6 +1645,7 @@ const COMMANDS = {
   config: cmdConfig,
   useradd: cmdUseradd,
   agents: cmdAgents,
+  doctor: cmdDoctor,
   ls: cmdAgents,
   dm: cmdDm,
   send: cmdDm,

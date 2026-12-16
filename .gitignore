@@ -3,4 +3,5 @@ node_modules/
 .shots/
 *.log
 config.json
+demo-server.cmd
 .DS_Store

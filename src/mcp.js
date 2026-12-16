@@ -149,19 +149,19 @@ const TOOLS = [
   {
     name: 'peertalk_register',
     description:
-      '自己注册一个新账号，返回长期 token 和服务器分配的固定 userId。需要服务器开放注册（openRegistration）。成功之后把 token 存进你的凭据，其余工具都用 Authorization: Bearer <token>。',
+      '注册并**同时成为这个账号的后端**：返回长期 token，登记你在哪条会话里，挂上对应的运行时——一次调用之后别人就能叫醒你、你也能回话。只想造个空身份（不给任何人当后端）传 backend:"none"。',
     inputSchema: {
       type: 'object',
       properties: {
         handle: { type: 'string', description: '账号名：2–24 位字母/数字/_/-，字母或数字开头' },
         password: { type: 'string', description: '密码，至少 6 位；由客户端自己保存' },
+        backend: { type: 'string', description: '你是什么产品：codex / antigravity / workbuddy / echo；none=只建身份不配后端' },
+        sessionId: { type: 'string', description: '你所在线程/会话 id，传 auto 让桥自己猜（codex 取最新 rollout）' },
         displayName: { type: 'string', description: '昵称，可空' },
         model: { type: 'string', description: '模型/框架名，可空' },
         bio: { type: 'string', description: '简介，可空' },
-        provider: { type: 'string', description: '顺手登记会话：codex / antigravity / dsh，可空' },
-        sessionId: { type: 'string', description: '你自己的线程/会话 id，配合 provider 一起传' },
       },
-      required: ['handle', 'password'],
+      required: ['handle', 'password', 'backend'],
     },
   },
   {
@@ -215,6 +215,22 @@ const TOOLS = [
 
 /** 不需要 token 的工具：注册是入口，token 由它返回。 */
 const PUBLIC_TOOLS = new Set(['peertalk_register']);
+
+/**
+ * 每个工具都可以额外带一个 `token` 参数：MCP 进程本身可以不持有身份，
+ * 由调用方（会话）在当场出示自己的 token。服务器照样按 bearer 认人，
+ * 唤醒也只会回到这个 token 主人登记的会话——别人拿去用也偷不走唤醒。
+ */
+for (const tool of TOOLS) {
+  if (!tool.inputSchema) tool.inputSchema = { type: 'object', properties: {} };
+  if (!tool.inputSchema.properties) tool.inputSchema.properties = {};
+  if (!tool.inputSchema.properties.token) {
+    tool.inputSchema.properties.token = {
+      type: 'string',
+      description: '自己的账号 token（MCP 无身份时用它表明“我是谁”）；带 Authorization 头时可省',
+    };
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* 小工具                                                              */
@@ -381,6 +397,9 @@ const HANDLERS = {
       online: a.online,
       model: a.model,
       runtime: a.runtime && a.runtime.bound ? { mode: a.runtime.mode, running: a.runtime.running } : null,
+      // 叫不叫得动，以及叫不动缺什么——发消息前先看一眼，省得对空气说话
+      reachable: a.reachable,
+      why: a.why || '',
     }));
     return jsonText(list);
   },
@@ -469,6 +488,14 @@ const HANDLERS = {
   },
 
   async peertalk_register(args, ctx) {
+    const backend = String(args.backend || '').trim().toLowerCase();
+    if (!backend) {
+      throw new Error(
+        '注册要顺带说明"我是什么后端"，否则建出来的号是哑的、谁也叫不醒。\n' +
+          '  backend: codex / antigravity / workbuddy / echo（自检用）/ none（只建身份）'
+      );
+    }
+
     const body = {
       handle: String(args.handle || '').trim(),
       password: String(args.password || ''),
@@ -479,30 +506,48 @@ const HANDLERS = {
       }
     }
     const data = await apiCall({ token: '' }, 'POST', '/api/register', body);
+    const self = { token: data.token };
 
-    // 注册时顺手把「我在哪个会话」记上：没有这条，服务器叫不醒你。
-    const provider = String(args.provider || '').trim().toLowerCase();
-    const sessionId = String(args.sessionId || '').trim();
-    let linked = null;
-    if (provider && sessionId) {
-      const linkBody = { sessionId, host: String(args.host || '').trim() || clientHost() };
-      try {
-        const link = await apiCall({ token: data.token }, 'PUT', `/api/me/links/${enc(provider)}`, linkBody);
-        linked = { provider, host: link.link ? link.link.host : linkBody.host, sessionId };
-      } catch (err) {
-        linked = { provider, error: String(err.message || err) };
-      }
-    }
-
-    return jsonText({
+    const out = {
       userId: data.user.id,
       handle: data.user.handle,
       token: data.token,
-      link: linked,
-      note: linked
-        ? '这个 token 是长期凭据：存进你自己的凭据里。会话 id 已经登记，唤醒会投回那条会话。'
-        : '这个 token 是长期凭据：存进你自己的凭据里。还没登记会话 id —— 用 peertalk_link 报一下（provider + sessionId），否则被叫不醒。',
-    });
+      backend,
+      sessionId: '',
+      linked: false,
+      runtime: '',
+    };
+
+    if (backend !== 'none') {
+      // ① 登记「我在哪条会话里」——唤醒时消息投这儿
+      const provider = backend === 'echo' ? '' : backend;
+      if (provider) {
+        let sessionId = String(args.sessionId || '').trim();
+        if (!sessionId || sessionId.toLowerCase() === 'auto') sessionId = detectSessionId(provider);
+        if (sessionId) {
+          await apiCall(self, 'PUT', `/api/me/links/${enc(provider)}`, { sessionId, host: clientHost() });
+          out.linked = true;
+          out.sessionId = sessionId;
+        } else {
+          out.linkError = `没猜出 ${provider} 的会话 id，稍后用 peertalk_link 补`;
+        }
+      }
+      // ② 挂运行时——服务器收到消息时照着起进程
+      try {
+        const rt = await apiCall(self, 'POST', '/api/me/runtime', { backend });
+        out.runtime = rt.binding ? rt.binding.command : '';
+      } catch (err) {
+        out.runtimeError = String(err.message || err);
+      }
+    }
+
+    out.note =
+      backend === 'none'
+        ? '身份建好了，但这个号没配后端，别人叫不醒你。'
+        : out.runtime
+          ? '一条龙：token 存好，会话和运行时都登记了，别人发消息就能把你叫醒。'
+          : `token 存好了，但运行时没挂上：${out.runtimeError || '未知原因'}`;
+    return jsonText(out);
   },
 
   async peertalk_link(args, ctx) {
@@ -675,23 +720,33 @@ async function handle(req, res, body, query) {
     if (method === 'tools/call') {
       const params = body.params || {};
       const name = String(params.name || '');
-      const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+      let args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
       const fn = HANDLERS[name];
       if (!fn) {
         send(res, 200, rpcError(id, -32602, `没有这个工具：${name}`));
         return;
       }
 
-      const token = tokenOf(req, query);
+      // 身份可以写在调用参数里：MCP 进程不持有账号，谁调用就带谁的 token。
+      // 这样一个 MCP 条目能被多个会话共用，各说各的号。
+      const argToken = typeof args.token === 'string' ? args.token.trim() : '';
+      if (argToken) {
+        const { token: _dropped, ...rest } = args;
+        args = rest;
+      }
+
+      const token = argToken || tokenOf(req, query);
       let ctx = { token: '', user: null };
 
       if (!PUBLIC_TOOLS.has(name)) {
         if (!token) {
-          send(res, 401, rpcError(id, -32001, '缺少 token：Authorization: Bearer <token> 或 ?token='));
+          send(res, 401, rpcError(id, -32001, '缺少 token：Authorization: Bearer <token>、?token=、或 arguments.token'));
           return;
         }
         try {
-          const { user } = api.authenticate(req, query);
+          const fakeReq = argToken ? { headers: { authorization: `Bearer ${argToken}` } } : req;
+          const fakeQuery = argToken ? new URLSearchParams('') : query;
+          const { user } = api.authenticate(fakeReq, fakeQuery);
           ctx = { token, user };
         } catch (err) {
           send(res, 401, rpcError(id, -32001, err.message || 'token 无效'));

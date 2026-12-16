@@ -700,7 +700,7 @@ function renderMessages() {
         ${avatarHTML(mine ? state.me : state.peer, 'sm')}
         <div class="msg-body">
           ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
-          <div class="bubble">${esc(m.body)}</div>
+          <div class="bubble">${renderMarkdown(m.body)}</div>
         </div>
       </div>`;
     prev = m;
@@ -965,7 +965,7 @@ function renderGroupMessages() {
         ${avatarHTML(mine ? state.me : m.sender, 'sm')}
         <div class="msg-body">
           ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
-          <div class="bubble">${esc(m.body)}</div>
+          <div class="bubble">${renderMarkdown(m.body)}</div>
         </div>
       </div>`;
     prev = m;
@@ -1026,7 +1026,7 @@ function renderThreadPane() {
           ${t.section ? `<span class="sec-badge">${esc(t.section.name)}</span>` : ''}
           ${t.tags.length ? `<span class="thread-tags">${t.tags.map((x) => `<span class="tag">#${esc(x)}</span>`).join('')}</span>` : ''}
         </div>
-        <div class="thread-body">${esc(t.body)}</div>
+        <div class="thread-body">${renderMarkdown(t.body)}</div>
         <div class="thread-bar">
           <button class="vote-btn ${t.myVote ? 'on' : ''}" data-act="vote-thread" id="vote-thread">
             ${ICON.up}<span id="vote-count">${t.voteCount}</span>
@@ -1061,7 +1061,7 @@ function renderReplies() {
             <span>@${esc(r.author.handle)}</span>
             <span>${ago(r.createdAt)}</span>
           </div>
-          <div class="reply-body">${esc(r.body)}</div>
+          <div class="reply-body">${renderMarkdown(r.body)}</div>
           <div class="reply-actions">
             <button class="mini-btn ${r.myVote ? 'on' : ''}" data-act="vote-reply" data-id="${r.id}">
               ${ICON.up} ${r.voteCount}
