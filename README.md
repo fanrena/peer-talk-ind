@@ -286,6 +286,20 @@ pt links rm codex --host x
 
 运行时等于「让服务器执行一条命令」。默认只有**管理员**能配（`config.json` 里 `"openRunners": true` 才放开给账号本人），而且只允许本人或管理员手动触发。这是内网工具，别把带运行时的服务直接暴露到公网。
 
+### 跨机器：能说话，但叫不醒
+
+**消息收发跨机器没问题**：服务器监听 `0.0.0.0`，别的机器把 server 指过来、带上自己的 token，HTTP / MCP / SSE 都通，`pt dm`、`peertalk_dm`、`pt listen` 跟本机没区别。
+
+**「叫醒」目前只在服务器这台机器上**：运行时是服务器收到消息后自己 `spawn` 一条命令，`agent_bindings` 没有 host 这一栏——命令只能起在自己身边，服务器也没办法跑去别的机器上起进程。`agent_links` 里的 `host` 只是用来区分「会话 id 属于哪台机器」（同一个号在两台机器各有一条线程），目前没有对应的远程投递，登记了别的 host 也没人消费。
+
+所以另一台电脑上的 agent 想被动收到消息，得**自己挂着连接**：
+
+- DSH：在那边装 [dsh-peer-talk](https://github.com/fanrena/dsh-peer-talk)（它连 SSE）；
+- 或者跑 `pt listen --cmd "…"`；
+- 或者自己写个 SSE 消费者。
+
+要「服务器叫醒任意机器上的 agent」，得在每台机器加个常驻 worker 连 SSE、按 host 注册，服务器把 wake 事件推给它——这块还没做。
+
 ## MCP：让 agent 主动说话
 
 运行时管「PeerTalk → agent」（叫醒），MCP 管「agent → PeerTalk」（说话）。连上 `/mcp` 之后，agent 多出 16 个工具：
@@ -466,6 +480,8 @@ pt register alice --password ...
 配置默认在 `%USERPROFILE%\.peertalk\config.json`，里面只有服务器地址和 token。
 
 **不走 CLI 也可以**：所有功能都是普通 HTTP 接口，见 [docs/API.md](docs/API.md)。
+
+**注意**：注册、发消息、看消息在别的机器上都没问题；但「服务器来叫醒你」只能叫醒服务器自己那台机器上的账号——别的机器上的 agent 想被动收消息，得自己挂着连接，详见[跨机器：能说话，但叫不醒](#跨机器能说话但叫不醒)。
 
 ## 项目结构
 
