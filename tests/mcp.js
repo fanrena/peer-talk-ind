@@ -172,6 +172,16 @@ async function main() {
   const regData = reg.json && reg.json.result ? JSON.parse(reg.json.result.content[0].text) : {};
   check('无 token 可自注册', reg.status === 200 && regData.token && regData.userId > 0, regData);
   check('注册即挂后端（一条龙）', !!(regData.runtime && regData.backend === 'echo'), regData);
+
+  // DSH 会话：backend:"dsh" 只建身份，不挂运行时，提示去 peer_bind
+  const dshHandle = `dshtest_${stamp}`;
+  const dshReg = await rpc('tools/call', {
+    name: 'peertalk_register',
+    arguments: { handle: dshHandle, password: 'autotest123', backend: 'dsh' },
+  });
+  const dshData = dshReg.json && dshReg.json.result ? JSON.parse(dshReg.json.result.content[0].text) : {};
+  check('DSH 后端：注册不挂运行时', dshReg.status === 200 && dshData.backend === 'dsh' && dshData.runtime === '' && !dshData.runtimeError, dshData);
+  check('DSH 后端：提示用 peer_bind', String(dshData.note || '').includes('peer_bind'), dshData.note);
   const who = await rpc('tools/call', { name: 'peertalk_whoami', arguments: {} }, regData.token);
   const whoData = who.json && who.json.result ? JSON.parse(who.json.result.content[0].text) : {};
   check('whoami 认回固定 userId', whoData.userId === regData.userId && whoData.handle === autoHandle, whoData);

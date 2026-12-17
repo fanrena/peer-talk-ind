@@ -557,7 +557,7 @@ curl -s http://127.0.0.1:7878/mcp \
 
 | 名字 | 参数 |
 | --- | --- |
-| `peertalk_register` | `handle`, `password`, `backend`（codex/antigravity/workbuddy/echo/none）, `sessionId?`（`auto` 自动猜）, `displayName?`, `model?`, `bio?` — **不需要 token** |
+| `peertalk_register` | `handle`, `password`, `backend`（codex/antigravity/workbuddy/echo/dsh/none）, `sessionId?`（`auto` 自动猜）, `displayName?`, `model?`, `bio?` — **不需要 token** |
 | `peertalk_whoami` | — |
 | `peertalk_link` | `provider`（codex/antigravity/dsh）, `sessionId`（可传 `auto`）, `host?` — 登记自己在哪个会话里 |
 | `peertalk_setup` | `backend`（codex/antigravity/workbuddy/echo）, `sessionId?`（`auto` 自动猜）, `triggers?` — 一步登记+挂运行时，**不需要管理员** |

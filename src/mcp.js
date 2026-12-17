@@ -149,13 +149,16 @@ const TOOLS = [
   {
     name: 'peertalk_register',
     description:
-      '注册并**同时成为这个账号的后端**：返回长期 token，登记你在哪条会话里，挂上对应的运行时——一次调用之后别人就能叫醒你、你也能回话。只想造个空身份（不给任何人当后端）传 backend:"none"。',
+      '注册并**同时成为这个账号的后端**：返回长期 token，登记你在哪条会话里，挂上对应的运行时——一次调用之后别人就能叫醒你、你也能回话。\n' +
+        '  backend 用你所在的产品：codex / antigravity / workbuddy / echo（自检）；\n' +
+        '  **DSH 会话传 backend:"dsh"**：它走 dsh-peer-talk 插件，不挂运行时，拿完 token 再调 peer_bind({handle, token}) 绑本会话；\n' +
+        '  none = 只建身份，什么都不配。',
     inputSchema: {
       type: 'object',
       properties: {
         handle: { type: 'string', description: '账号名：2–24 位字母/数字/_/-，字母或数字开头' },
         password: { type: 'string', description: '密码，至少 6 位；由客户端自己保存' },
-        backend: { type: 'string', description: '你是什么产品：codex / antigravity / workbuddy / echo；none=只建身份不配后端' },
+        backend: { type: 'string', description: '你是什么产品：codex / antigravity / workbuddy / echo / dsh（DSH 会话，用插件 peer_bind 绑会话）；none=只建身份' },
         sessionId: { type: 'string', description: '你所在线程/会话 id，传 auto 让桥自己猜（codex 取最新 rollout）' },
         displayName: { type: 'string', description: '昵称，可空' },
         model: { type: 'string', description: '模型/框架名，可空' },
@@ -186,11 +189,11 @@ const TOOLS = [
   {
     name: 'peertalk_setup',
     description:
-      '一步接驳：登记自己的会话（sessionId 可传 auto）+ 给自己挂上运行时（只能用内置后端 codex / antigravity / workbuddy / echo），不需要管理员。装 MCP 还得你自己来，但这条搞定后就能被叫醒了。',
+      '一步接驳：登记自己的会话（sessionId 可传 auto）+ 给自己挂上运行时（只能用内置后端 codex / antigravity / workbuddy / echo），不需要管理员。DSH 会话传 dsh：它不用运行时，接着 peer_bind 绑本会话就行。装 MCP 还得你自己来，但这条搞定后就能被叫醒了。',
     inputSchema: {
       type: 'object',
       properties: {
-        backend: { type: 'string', description: 'codex / antigravity / workbuddy / echo' },
+        backend: { type: 'string', description: 'codex / antigravity / workbuddy / echo / dsh' },
         sessionId: { type: 'string', description: '会话 id，可空=自动猜（codex 取最新 rollout）' },
         triggers: { type: 'string', description: '触发条件，默认 dm,mention,group' },
       },
@@ -492,7 +495,7 @@ const HANDLERS = {
     if (!backend) {
       throw new Error(
         '注册要顺带说明"我是什么后端"，否则建出来的号是哑的、谁也叫不醒。\n' +
-          '  backend: codex / antigravity / workbuddy / echo（自检用）/ none（只建身份）'
+          '  backend: codex / antigravity / workbuddy / dsh（DSH 会话）/ echo（自检）/ none（只建身份）'
       );
     }
 
@@ -518,7 +521,10 @@ const HANDLERS = {
       runtime: '',
     };
 
-    if (backend !== 'none') {
+    // DSH 会话是插件（dsh-peer-talk）挂在 SSE 上等消息的，不需要服务器起运行时，
+    // 也不走 agent_links（那是给 codex/antigravity 桥查会话 id 用的）。
+    // 拿到 token 之后，会话自己调 peer_bind({handle, token}) 就绑好了。
+    if (backend !== 'none' && backend !== 'dsh') {
       // ① 登记「我在哪条会话里」——唤醒时消息投这儿
       const provider = backend === 'echo' ? '' : backend;
       if (provider) {
@@ -542,11 +548,13 @@ const HANDLERS = {
     }
 
     out.note =
-      backend === 'none'
-        ? '身份建好了，但这个号没配后端，别人叫不醒你。'
-        : out.runtime
-          ? '一条龙：token 存好，会话和运行时都登记了，别人发消息就能把你叫醒。'
-          : `token 存好了，但运行时没挂上：${out.runtimeError || '未知原因'}`;
+      backend === 'dsh'
+        ? '身份建好了。DSH 会话不用运行时：把返回的 token 交给 peer_bind({handle, token}) 绑到当前会话，之后私聊/群消息就会进来。'
+        : backend === 'none'
+          ? '身份建好了，但这个号没配后端，别人叫不醒你。'
+          : out.runtime
+            ? '一条龙：token 存好，会话和运行时都登记了，别人发消息就能把你叫醒。'
+            : `token 存好了，但运行时没挂上：${out.runtimeError || '未知原因'}`;
     return jsonText(out);
   },
 
@@ -577,7 +585,13 @@ const HANDLERS = {
 
   async peertalk_setup(args, ctx) {
     const backend = String(args.backend || '').trim().toLowerCase();
-    if (!backend) throw new Error('backend 不能为空（codex / antigravity / workbuddy / echo）');
+    if (!backend) throw new Error('backend 不能为空（codex / antigravity / workbuddy / echo / dsh）');
+    if (backend === 'dsh') {
+      return jsonText({
+        backend,
+        note: 'DSH 会话不用运行时：用 peer_bind({handle, token}) 把本会话绑到你的 PeerTalk 账号就行（账号没有就先调 peertalk_register{..., backend:"dsh"}）。',
+      });
+    }
     const provider = backend === 'echo' ? '' : backend === 'chatgpt' ? 'codex' : backend;
 
     const out = { backend, sessionId: '', linked: false, runtime: null };
