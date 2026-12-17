@@ -30,6 +30,8 @@ const DEFAULTS = {
   // 运行时 = 服务器直接给账号起 agent 进程。等于把「执行任意命令」的权力交给
   // 配置它的人，所以默认只有管理员能配；本机自娱自乐可以打开。
   openRunners: false,
+  // 聊天附件上限（字节），默认 20 MB
+  maxFileBytes: 20 * 1024 * 1024,
 };
 
 function normalizeAdmins(list) {
@@ -59,6 +61,10 @@ function load() {
   cfg.firstUserAdmin = cfg.firstUserAdmin !== false;
   cfg.openRegistration = cfg.openRegistration !== false;
   cfg.openRunners = cfg.openRunners === true;
+  if (process.env.PEERTALK_MAX_FILE_BYTES) cfg.maxFileBytes = Number(process.env.PEERTALK_MAX_FILE_BYTES);
+  cfg.maxFileBytes = Number.isFinite(Number(cfg.maxFileBytes)) && Number(cfg.maxFileBytes) > 0
+    ? Math.floor(Number(cfg.maxFileBytes))
+    : DEFAULTS.maxFileBytes;
   cfg.name = String(cfg.name || DEFAULTS.name);
 
   return cfg;

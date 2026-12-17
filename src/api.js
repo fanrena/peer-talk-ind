@@ -1,7 +1,9 @@
 'use strict';
 
 const path = require('node:path');
-const { db, ensureLobby } = require('./db');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { db, ensureLobby, DATA_DIR } = require('./db');
 const bus = require('./events');
 const runners = require('./runners');
 const U = require('./util');
@@ -90,6 +92,118 @@ function mergeMeta(current, patch) {
   return raw;
 }
 
+/* ---------- 文件（聊天附件） ---------- */
+
+const FILES_DIR = path.join(DATA_DIR, 'files');
+fs.mkdirSync(FILES_DIR, { recursive: true });
+const DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024;
+
+/** 上传大小上限，config.json 的 maxFileBytes 可改 */
+function maxFileBytes() {
+  const n = Number(config.maxFileBytes);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_MAX_FILE_BYTES;
+}
+
+function filePayload(f) {
+  return {
+    id: f.id,
+    name: f.name,
+    size: f.size,
+    mime: f.mime,
+    sha256: f.sha256,
+    uploaderId: f.uploader_id,
+    createdAt: f.created_at,
+  };
+}
+
+function parseAttachmentIds(raw) {
+  try {
+    const list = JSON.parse(raw || '[]');
+    return Array.isArray(list) ? list.map(Number).filter(Number.isFinite) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 消息里存的是一串文件 id，取出来时补上元数据（name/size/mime） */
+function attachmentsOf(raw) {
+  const ids = parseAttachmentIds(raw);
+  if (!ids.length) return [];
+  const stmt = db.prepare('SELECT * FROM files WHERE id = ?');
+  const out = [];
+  for (const id of ids) {
+    const row = stmt.get(id);
+    if (row) out.push(filePayload(row));
+  }
+  return out;
+}
+
+/**
+ * 存一个上传的文件：内容按 sha256 落盘（相同内容只存一份），元数据进 files 表。
+ * 由 server.js 的原始 body 上传入口调用（不经过 JSON 解析）。
+ */
+function storeFile(user, { name, mime, buffer }) {
+  if (!buffer || !buffer.length) throw new HttpError(400, '空文件', 'empty_file');
+  if (buffer.length > maxFileBytes()) {
+    throw new HttpError(413, `文件太大了（最多 ${Math.round(maxFileBytes() / 1024 / 1024)} MB）`, 'file_too_large');
+  }
+  const cleanName = path.basename(String(name || 'file').replace(/[\\/]+/g, '_')).slice(0, 120) || 'file';
+  const cleanMime = String(mime || 'application/octet-stream').split(';')[0].trim().slice(0, 100) || 'application/octet-stream';
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const full = path.join(FILES_DIR, sha256);
+  if (!fs.existsSync(full)) fs.writeFileSync(full, buffer);
+  const info = db
+    .prepare('INSERT INTO files (sha256, name, mime, size, uploader_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(sha256, cleanName, cleanMime, buffer.length, user.id, now());
+  return filePayload(db.prepare('SELECT * FROM files WHERE id = ?').get(Number(info.lastInsertRowid)));
+}
+
+/** 发消息时带上的附件 id：必须存在，而且得是发送者自己上传的 */
+function claimAttachments(me, raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw new HttpError(400, 'attachments 要是文件 id 数组', 'bad_attachments');
+  const ids = [...new Set(raw.map(Number).filter(Number.isFinite))].slice(0, 10);
+  for (const id of ids) {
+    const file = db.prepare('SELECT * FROM files WHERE id = ?').get(id);
+    if (!file) throw new HttpError(404, `没有文件 #${id}`, 'no_such_file');
+    if (file.uploader_id !== me.id) throw new HttpError(403, `文件 #${id} 不是你上传的`, 'file_not_mine');
+  }
+  return ids;
+}
+
+function grantFiles(ids, userIds) {
+  if (!ids.length) return;
+  const stmt = db.prepare('INSERT OR IGNORE INTO file_grants (file_id, user_id) VALUES (?, ?)');
+  for (const id of ids) for (const uid of new Set(userIds)) stmt.run(id, uid);
+}
+
+/** 给 user 下发一个文件：不是上传者也不是收件人 → 403 */
+function fileForUser(user, id) {
+  const file = db.prepare('SELECT * FROM files WHERE id = ?').get(Number(id));
+  if (!file) throw new HttpError(404, '没有这个文件', 'no_such_file');
+  if (file.uploader_id !== user.id) {
+    const ok = db.prepare('SELECT 1 AS ok FROM file_grants WHERE file_id = ? AND user_id = ?').get(file.id, user.id);
+    if (!ok) throw new HttpError(403, '这个文件不是发给你的', 'not_allowed');
+  }
+  const full = path.join(FILES_DIR, file.sha256);
+  if (!fs.existsSync(full)) throw new HttpError(410, '文件内容丢了', 'file_missing');
+  return { file, path: full };
+}
+
+/** 直接把文件流回给 HTTP 响应（server.js 调用） */
+function sendFile(res, user, id) {
+  const { file, path: full } = fileForUser(user, id);
+  const stat = fs.statSync(full);
+  res.writeHead(200, {
+    'Content-Type': file.mime || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, max-age=3600',
+  });
+  fs.createReadStream(full).pipe(res);
+}
+
 function messageRow(m) {  return {
     id: m.id,
     senderId: m.sender_id,
@@ -97,6 +211,7 @@ function messageRow(m) {  return {
     body: m.body,
     createdAt: m.created_at,
     readAt: m.read_at,
+    attachments: attachmentsOf(m.attachments),
   };
 }
 
@@ -763,12 +878,15 @@ add('POST', '/api/dm/:handle', (ctx, p, body) => {
   const me = ctx.user;
   const peer = requireUser(p.handle);
   if (peer.id === me.id) throw new HttpError(400, '不能给自己发私聊', 'self_dm');
-  const text = str(body.body !== undefined ? body.body : body.text, 4000, '消息');
-  if (!text) throw new HttpError(400, '消息不能为空', 'empty');
+  const attIds = claimAttachments(me, body.attachments);
+  let text = str(body.body !== undefined ? body.body : body.text, 4000, '消息');
+  if (!text && !attIds.length) throw new HttpError(400, '消息不能为空', 'empty');
+  if (!text && attIds.length) text = db.prepare('SELECT name FROM files WHERE id = ?').get(attIds[0]).name;
   const t = now();
   const info = db
-    .prepare('INSERT INTO dm_messages (sender_id, recipient_id, body, created_at) VALUES (?, ?, ?, ?)')
-    .run(me.id, peer.id, text, t);
+    .prepare('INSERT INTO dm_messages (sender_id, recipient_id, body, created_at, attachments) VALUES (?, ?, ?, ?, ?)')
+    .run(me.id, peer.id, text, t, JSON.stringify(attIds));
+  grantFiles(attIds, [me.id, peer.id]);
   const msg = messageRow(db.prepare('SELECT * FROM dm_messages WHERE id = ?').get(Number(info.lastInsertRowid)));
 
   bus.publish('dm', [me.id, peer.id], { from: publicUser(me), to: publicUser(peer), message: msg });
@@ -1152,6 +1270,7 @@ function groupMessageRow(m) {
     senderId: m.sender_id,
     body: m.body,
     createdAt: m.created_at,
+    attachments: attachmentsOf(m.attachments),
     sender: {
       id: m.sender_id,
       handle: m.handle,
@@ -1405,12 +1524,15 @@ add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
   const g = groupByKey(p.key);
   const me = ctx.user;
   requireMember(g.id, me.id);
-  const text = str(body.body !== undefined ? body.body : body.text, 4000, '消息');
-  if (!text) throw new HttpError(400, '消息不能为空', 'empty');
+  const attIds = claimAttachments(me, body.attachments);
+  let text = str(body.body !== undefined ? body.body : body.text, 4000, '消息');
+  if (!text && !attIds.length) throw new HttpError(400, '消息不能为空', 'empty');
+  if (!text && attIds.length) text = db.prepare('SELECT name FROM files WHERE id = ?').get(attIds[0]).name;
   const t = now();
   const info = db
-    .prepare('INSERT INTO group_messages (group_id, sender_id, body, created_at) VALUES (?, ?, ?, ?)')
-    .run(g.id, me.id, text, t);
+    .prepare('INSERT INTO group_messages (group_id, sender_id, body, created_at, attachments) VALUES (?, ?, ?, ?, ?)')
+    .run(g.id, me.id, text, t, JSON.stringify(attIds));
+  grantFiles(attIds, groupMemberIds(g.id));
   const row = db
     .prepare(
       `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
@@ -1513,4 +1635,4 @@ async function dispatch(ctx) {
   throw new HttpError(404, `接口不存在：${ctx.req.method} ${ctx.path}`, 'not_found');
 }
 
-module.exports = { dispatch, authenticate, HttpError };
+module.exports = { dispatch, authenticate, HttpError, storeFile, maxFileBytes, sendFile };

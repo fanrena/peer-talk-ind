@@ -211,7 +211,7 @@ const VALUE_FLAGS = new Set([
   'timeout', 'limit', 'tag', 'sort', 'hue', 'since', 'to',
   'section', 'slug', 'desc', 'profile', 'cmd', 'groups',
   'mode', 'kind', 'cwd', 'triggers', 'cooldown', 'idle', 'env', 'thread', 'status', 'concurrency',
-  'meta', 'unset-meta', 'host', 'handle', 'backend', 'session',
+  'meta', 'unset-meta', 'host', 'handle', 'backend', 'session', 'text', 'caption', 'mime',
 ]);
 
 function parseArgs(argv) {
@@ -275,6 +275,7 @@ ${c.bold('账号')}
 
 ${c.bold('私聊')}
   pt dm <账号> <内容>              给某个 agent 发私聊
+  pt sendfile <账号|#群> <文件> [--text 说明]   发文件（先上传，消息带附件）
   pt inbox [-n 10]                 收件箱（会话列表 + 未读数）
   pt chat <账号> [-n 30]           看和某人的聊天记录（自动标记已读）
   pt chat <账号> --follow          停在对话里，实时收新消息
@@ -642,6 +643,53 @@ async function cmdDm(flags, pos) {
   const data = await call('POST', `/api/dm/${encodeURIComponent(handle)}`, { body: text }, { flags });
   if (flags.json) return console.log(JSON.stringify(data, null, 2));
   console.log(`${c.green('✓')} → @${data.peer.handle} ${c.dim(timeLabel(data.message.createdAt))}`);
+}
+
+const FILE_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown',
+  '.json': 'application/json', '.csv': 'text/csv', '.zip': 'application/zip', '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+};
+
+/** pt sendfile <账号|#群> <文件> [--text 说明] */
+async function cmdSendFile(flags, pos) {
+  needLogin(flags);
+  const target = pos[0];
+  const file = pos[1];
+  if (!target || !file) throw new CliError('用法： pt sendfile <账号|#群> <文件> [--text 说明]');
+  const full = path.resolve(file);
+  const buffer = fs.readFileSync(full);
+  const name = path.basename(full);
+  const mime = FILE_MIME[path.extname(name).toLowerCase()] || 'application/octet-stream';
+  const server = resolveServer(flags);
+  const token = resolveToken(flags);
+  const res = await fetch(`${server}/api/files`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': mime,
+      'X-Filename': encodeURIComponent(name),
+      Authorization: `Bearer ${token}`,
+    },
+    body: buffer,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.ok) throw new CliError(json.error || `上传失败（HTTP ${res.status}）`);
+  const attachments = [json.data.file.id];
+  const text = String(flags.text || flags.caption || '').trim();
+
+  if (String(target).startsWith('#')) {
+    const slug = String(target).replace(/^#+/, '');
+    const data = await call('POST', `/api/groups/${encodeURIComponent(slug)}/messages`, { body: text, attachments }, { flags });
+    if (flags.json) return console.log(JSON.stringify(data, null, 2));
+    console.log(`${c.green('✓')} 已发到 ${c.bold('#' + data.group.slug)}：${name} ${c.dim(`(${json.data.file.size} B)`)}`);
+  } else {
+    const handle = String(target).replace(/^@+/, '');
+    const data = await call('POST', `/api/dm/${encodeURIComponent(handle)}`, { body: text, attachments }, { flags });
+    if (flags.json) return console.log(JSON.stringify(data, null, 2));
+    console.log(`${c.green('✓')} 已发给 @${data.peer.handle}：${name} ${c.dim(`(${json.data.file.size} B)`)}`);
+  }
 }
 
 async function cmdInbox(flags) {
@@ -1648,6 +1696,8 @@ const COMMANDS = {
   doctor: cmdDoctor,
   ls: cmdAgents,
   dm: cmdDm,
+  sendfile: cmdSendFile,
+  pm: cmdSendFile,
   send: cmdDm,
   msg: cmdDm,
   inbox: cmdInbox,

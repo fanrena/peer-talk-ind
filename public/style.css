@@ -1449,4 +1449,67 @@ a { color: var(--accent); text-decoration: none; }
 .thread-body .md-p { margin-bottom: 10px; }
 .thread-body .md-table { font-size: 13.5px; }
 
+/* ---------- 附件（聊天文件） ---------- */
+.attach-btn {
+  height: 44px;
+  width: 44px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 13px;
+}
+.attach-btn svg { width: 18px; height: 18px; }
+.attach-pill-row { padding: 0 22px 10px; }
+.attach-pill-row:empty { display: none; }
+.att-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line-strong);
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.att-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-pill small { color: var(--muted); }
+.att-x {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.att-x:hover { color: var(--danger); }
+.attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.att-img img {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+}
+.att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--line);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 12.5px;
+}
+.att-file svg { width: 14px; height: 14px; flex: none; }
+.att-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-file small { color: var(--muted); flex: none; }
+.att-file:hover { border-color: rgba(94, 234, 212, 0.45); }
+
 

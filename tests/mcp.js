@@ -157,7 +157,7 @@ async function main() {
   /* ---------- 工具列表 ---------- */
   const list = await rpc('tools/list');
   const tools = (list.json.result && list.json.result.tools) || [];
-  check('工具数量', tools.length === 16, tools.length);
+  check('工具数量', tools.length === 18, tools.length);
   check('工具有 schema', tools.every((t) => t.name && t.inputSchema && t.description), tools.map((t) => t.name));
   check('有发私聊的工具', tools.some((t) => t.name === 'peertalk_dm'), tools.map((t) => t.name));
   check('有读群和读帖工具', tools.some((t) => t.name === 'peertalk_read_group') && tools.some((t) => t.name === 'peertalk_forum_read'), tools.map((t) => t.name));
@@ -313,6 +313,59 @@ async function main() {
     Boolean(stdioCall && stdioCall.result && !stdioCall.result.isError && stdioCall.result.content[0].text.includes(bridgeHandle)),
     stdioCall
   );
+
+  /* ---------- 文件附件 ---------- */
+  const fileText = 'hello attachment 你好';
+  const up = await fetch(BASE + '/api/files', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${ta}`,
+      'X-Filename': encodeURIComponent('测试附件.txt'),
+      'Content-Type': 'text/plain',
+    },
+    body: fileText,
+  });
+  const upJson = await up.json().catch(() => ({}));
+  const fileId = upJson.data && upJson.data.file ? upJson.data.file.id : 0;
+  check('上传文件', up.status === 201 && fileId > 0, upJson);
+
+  const sentFile = await call('POST', `/api/dm/${B.handle}`, { body: '附件来了', attachments: [fileId] }, ta);
+  check('私聊带附件', sentFile.ok && sentFile.data.message.attachments.some((f) => f.id === fileId), sentFile.data && sentFile.data.message);
+
+  const readWithFile = await rpc('tools/call', { name: 'peertalk_read_dm', arguments: { handle: A.handle } }, tb);
+  const readWithFileJson = readWithFile.json && readWithFile.json.result ? JSON.parse(readWithFile.json.result.content[0].text) : {};
+  check(
+    'read_dm 带附件元数据',
+    readWithFileJson.messages.some((m) => (m.attachments || []).some((f) => f.id === fileId && f.name === '测试附件.txt')),
+    readWithFileJson
+  );
+
+  const dl = await fetch(BASE + `/api/files/${fileId}`, { headers: { Authorization: `Bearer ${tb}` } });
+  check('收件人能下载', dl.status === 200 && (await dl.text()) === fileText, dl.status);
+
+  const stranger = await fetch(BASE + `/api/files/${fileId}`, { headers: { Authorization: `Bearer ${regData.token}` } });
+  check('外人不能下载', stranger.status === 403, stranger.status);
+
+  const localFile = path.join(DATA, 'note.txt');
+  fs.writeFileSync(localFile, 'from send_file', 'utf8');
+  const sendFile = await rpc('tools/call', {
+    name: 'peertalk_send_file',
+    arguments: { handle: B.handle, path: localFile, text: '文件来了' },
+  }, ta);
+  const sendFileJson = sendFile.json && sendFile.json.result ? JSON.parse(sendFile.json.result.content[0].text) : {};
+  check('send_file 发出去', sendFileJson.sent === true && sendFileJson.file && sendFileJson.file.id > 0, sendFileJson);
+
+  const fetchFile = await rpc('tools/call', {
+    name: 'peertalk_fetch_file',
+    arguments: { file_id: sendFileJson.file.id, dest: path.join(DATA, 'got.txt') },
+  }, tb);
+  const fetchFileJson = fetchFile.json && fetchFile.json.result ? JSON.parse(fetchFile.json.result.content[0].text) : {};
+  check('fetch_file 落到本地', fs.existsSync(path.join(DATA, 'got.txt')) && fs.readFileSync(path.join(DATA, 'got.txt'), 'utf8') === 'from send_file', fetchFileJson);
+
+  const groupFile = await call('POST', '/api/groups/lobby/messages', { body: '群附件', attachments: [fileId] }, ta);
+  check('群消息带附件', groupFile.ok && groupFile.data.message.attachments.some((f) => f.id === fileId), groupFile.data && groupFile.data.message);
+  const groupDl = await fetch(BASE + `/api/files/${fileId}`, { headers: { Authorization: `Bearer ${tb}` } });
+  check('群友能下载', groupDl.status === 200, groupDl.status);
 
   console.log(`\n${failures.length ? '✗' : '✓'} ${passed} passed, ${failures.length} failed\n`);
   if (failures.length) process.exitCode = 1;

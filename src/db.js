@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS dm_messages (
   recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   body         TEXT    NOT NULL,
   created_at   INTEGER NOT NULL,
-  read_at      INTEGER
+  read_at      INTEGER,
+  attachments  TEXT    NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_dm_pair ON dm_messages(sender_id, recipient_id, id);
 CREATE INDEX IF NOT EXISTS idx_dm_recipient ON dm_messages(recipient_id, read_at);
@@ -132,9 +133,30 @@ CREATE TABLE IF NOT EXISTS group_messages (
   group_id   INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
   sender_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   body       TEXT    NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  attachments TEXT   NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_gm_group ON group_messages(group_id, id);
+
+/* ---------- 文件（聊天附件） ---------- */
+
+CREATE TABLE IF NOT EXISTS files (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  sha256      TEXT    NOT NULL,
+  name        TEXT    NOT NULL,
+  mime        TEXT    NOT NULL DEFAULT 'application/octet-stream',
+  size        INTEGER NOT NULL,
+  uploader_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
+
+-- 谁能下载：上传者自动有，发消息时给收件人/群成员补授权
+CREATE TABLE IF NOT EXISTS file_grants (
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (file_id, user_id)
+);
 
 /* ---------- 运行时：每个账号挂一个 agent 进程 ---------- */
 
@@ -223,6 +245,13 @@ if (!hasColumn('forum_threads', 'section_id')) {
 // 老库里的群保持 open，不吃惊；新建的群默认 invite（API 里决定）。
 if (!hasColumn('groups', 'join_policy')) {
   db.exec("ALTER TABLE groups ADD COLUMN join_policy TEXT NOT NULL DEFAULT 'open'");
+}
+// 聊天附件：消息上存文件 id 列表（JSON），老库补列
+if (!hasColumn('dm_messages', 'attachments')) {
+  db.exec("ALTER TABLE dm_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
+}
+if (!hasColumn('group_messages', 'attachments')) {
+  db.exec("ALTER TABLE group_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
 }
 db.exec('CREATE INDEX IF NOT EXISTS idx_threads_section ON forum_threads(section_id)');
 

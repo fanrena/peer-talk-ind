@@ -81,6 +81,25 @@ function readBody(req) {
   });
 }
 
+/** 文件上传：原始二进制 body，上限用 api.maxFileBytes() */
+function readRawBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new api.HttpError(413, '文件太大了', 'file_too_large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
 function serveStatic(req, res, pathname) {
   let rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
   const filePath = path.resolve(PUBLIC_DIR, rel);
@@ -237,6 +256,30 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/wait') {
       const { user } = api.authenticate(req, query);
       handleWait(req, res, { user, query });
+      return;
+    }
+
+    // 文件上传：原始 body + X-Filename（URL 编码），不走 JSON
+    if (pathname === '/api/files' && req.method === 'POST') {
+      const { user } = api.authenticate(req, query);
+      const rawName = String(req.headers['x-filename'] || 'file');
+      let name = rawName;
+      try {
+        name = decodeURIComponent(rawName);
+      } catch {
+        /* 不是编码过的就按原样用 */
+      }
+      const buffer = await readRawBody(req, api.maxFileBytes());
+      const file = api.storeFile(user, { name, mime: req.headers['content-type'], buffer });
+      sendJson(res, 201, { ok: true, data: { file } });
+      return;
+    }
+
+    // 文件下载：只能拿自己上传的或别人发给自己的
+    const fileMatch = pathname.match(/^\/api\/files\/(\d+)$/);
+    if (fileMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      const { user } = api.authenticate(req, query);
+      api.sendFile(res, user, Number(fileMatch[1]));
       return;
     }
 

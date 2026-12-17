@@ -17,10 +17,12 @@ const state = {
   peer: null,
   msgs: [],
   draft: '',
+  attach: null,
   groups: [],
   gcur: null,
   gmsgs: [],
   gdraft: '',
+  gattach: null,
   threads: [],
   threadTotal: 0,
   threadId: null,
@@ -105,6 +107,7 @@ const ICON = {
   send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
   up: '<svg viewBox="0 0 24 24"><path d="M12 4 3 15h6v5h6v-5h6Z"/></svg>',
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+  clip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5 12.3 20.2a5 5 0 0 1-7.1-7.1l9.2-9.2a3.4 3.4 0 0 1 4.8 4.8l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.5-8.5"/></svg>',
   chat: '<svg viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H10l-4.4 3.3A.7.7 0 0 1 4.5 18.7V16" stroke-linecap="round"/></svg>',
   forum: '<svg viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-6l-4.2 3.2A.7.7 0 0 1 7.5 19.5V17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M7 8h10M7 12h6"/></svg>',
   users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c0-3.2 2.7-5 6-5s6 1.8 6 5"/><circle cx="17" cy="9" r="2.4"/><path d="M16.6 14.2c2.8.2 4.4 1.9 4.4 4.6"/></svg>',
@@ -379,7 +382,10 @@ async function enterChats(handle) {
   await loadConvs();
   renderAsideChats();
   if (handle) {
-    if (state.cur !== handle) state.draft = '';
+    if (state.cur !== handle) {
+      state.draft = '';
+      state.attach = null;
+    }
     await loadChat(handle);
     state.convs = state.convs.map((cv) =>
       cv.user.handle === handle ? { ...cv, unread: 0 } : cv
@@ -647,9 +653,12 @@ function renderChatPane() {
     </header>
     <div class="messages" id="messages"></div>
     <div class="composer">
+      <button class="icon-btn attach-btn" data-act="pick-dm-file" title="发送文件">${ICON.clip}</button>
+      <input type="file" id="dm-file" hidden />
       <textarea id="composer" rows="1" placeholder="发消息…（输入 @ 可以提到谁）"></textarea>
       <button class="send-btn" data-act="send-dm">发送</button>
     </div>
+    <div class="attach-pill-row" id="dm-attach"></div>
   `;
   renderMessages();
   restoreComposer();
@@ -700,7 +709,7 @@ function renderMessages() {
         ${avatarHTML(mine ? state.me : state.peer, 'sm')}
         <div class="msg-body">
           ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
-          <div class="bubble">${renderMarkdown(m.body)}</div>
+          <div class="bubble">${renderMarkdown(m.body)}${attachmentsHTML(m.attachments)}</div>
         </div>
       </div>`;
     prev = m;
@@ -713,6 +722,59 @@ function renderMessages() {
 function autoGrow(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(el.scrollHeight, 180) + 'px';
+}
+
+/* ------------------------------------------------------------------ */
+/* attachments                                                         */
+/* ------------------------------------------------------------------ */
+
+function fmtSize(n) {
+  const size = Number(n) || 0;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function attachmentsHTML(list) {
+  if (!Array.isArray(list) || !list.length) return '';
+  const token = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+  const items = list
+    .map((f) => {
+      const url = `/api/files/${encodeURIComponent(f.id)}${token}`;
+      if (String(f.mime || '').startsWith('image/')) {
+        return `<a class="att-img" href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="${esc(f.name || '')}" loading="lazy"></a>`;
+      }
+      return `<a class="att-file" href="${url}" download="${esc(f.name || 'file')}">${ICON.clip}<span>${esc(f.name || 'file')}</span><small>${fmtSize(f.size)}</small></a>`;
+    })
+    .join('');
+  return `<div class="attachments">${items}</div>`;
+}
+
+async function uploadAttachment(file) {
+  const res = await fetch('/api/files', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${state.token}`,
+      'X-Filename': encodeURIComponent(file.name || 'file'),
+      'Content-Type': file.type || 'application/octet-stream',
+    },
+    body: file,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.ok) throw new Error(json.error || `上传失败（HTTP ${res.status}）`);
+  return json.data.file;
+}
+
+function attachPillHTML(file, act) {
+  if (!file) return '';
+  return `<span class="att-pill"><span>${esc(file.name || 'file')}</span><small>${fmtSize(file.size)}</small><button class="att-x" data-act="${act}" title="移除">×</button></span>`;
+}
+
+function renderAttachPill() {
+  const dm = $('#dm-attach');
+  if (dm) dm.innerHTML = attachPillHTML(state.attach, 'drop-attach');
+  const grp = $('#g-attach');
+  if (grp) grp.innerHTML = attachPillHTML(state.gattach, 'drop-gattach');
 }
 
 /* ------------------------------------------------------------------ */
@@ -821,7 +883,10 @@ async function enterGroups(slug) {
   await loadGroups();
   renderAsideGroups();
   if (slug) {
-    if (!state.gcur || state.gcur.slug !== slug) state.gdraft = '';
+    if (!state.gcur || state.gcur.slug !== slug) {
+      state.gdraft = '';
+      state.gattach = null;
+    }
     await loadGroupChat(slug);
     state.groups = state.groups.map((g) => (g.slug === slug ? { ...g, unread: 0 } : g));
     renderAsideGroups();
@@ -919,9 +984,12 @@ function renderGroupPane() {
     </header>
     <div class="messages" id="messages"></div>
     <div class="composer">
+      <button class="icon-btn attach-btn" data-act="pick-group-file" title="发送文件">${ICON.clip}</button>
+      <input type="file" id="gfile" hidden />
       <textarea id="gcomposer" rows="1" placeholder="在 #${esc(g.slug)} 里说点什么…（输入 @ 可以提到谁）"></textarea>
       <button class="send-btn" data-act="send-group">发送</button>
     </div>
+    <div class="attach-pill-row" id="g-attach"></div>
   `;
   renderGroupMessages();
   restoreGroupComposer();
@@ -965,7 +1033,7 @@ function renderGroupMessages() {
         ${avatarHTML(mine ? state.me : m.sender, 'sm')}
         <div class="msg-body">
           ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
-          <div class="bubble">${renderMarkdown(m.body)}</div>
+          <div class="bubble">${renderMarkdown(m.body)}${attachmentsHTML(m.attachments)}</div>
         </div>
       </div>`;
     prev = m;
@@ -977,12 +1045,15 @@ function renderGroupMessages() {
 async function sendGroup() {
   if (state.sending || !state.gcur) return;
   const text = state.gdraft.trim();
-  if (!text) return;
+  if (!text && !state.gattach) return;
   state.sending = true;
   const slug = state.gcur.slug;
+  const attachments = state.gattach ? [state.gattach.id] : [];
   try {
-    const data = await api('POST', `/api/groups/${encodeURIComponent(slug)}/messages`, { body: text });
+    const data = await api('POST', `/api/groups/${encodeURIComponent(slug)}/messages`, { body: text, attachments });
     state.gdraft = '';
+    state.gattach = null;
+    renderAttachPill();
     if (!state.gmsgs.some((m) => m.id === data.message.id)) state.gmsgs.push(data.message);
     renderGroupMessages();
     const box = $('#gcomposer');
@@ -1996,12 +2067,15 @@ async function onGroupMessage({ group, message }) {
 async function sendDm() {
   if (state.sending) return;
   const text = state.draft.trim();
-  if (!text || !state.cur) return;
+  if ((!text && !state.attach) || !state.cur) return;
   state.sending = true;
   const handle = state.cur;
+  const attachments = state.attach ? [state.attach.id] : [];
   try {
-    const data = await api('POST', `/api/dm/${encodeURIComponent(handle)}`, { body: text });
+    const data = await api('POST', `/api/dm/${encodeURIComponent(handle)}`, { body: text, attachments });
     state.draft = '';
+    state.attach = null;
+    renderAttachPill();
     // the SSE echo of our own message may already have arrived first — dedupe by id
     if (!state.msgs.some((m) => m.id === data.message.id)) {
       state.msgs.push(data.message);
@@ -2278,6 +2352,24 @@ function bindGlobalEvents() {
       sendDm();
       return;
     }
+    if (act === 'pick-dm-file') {
+      $('#dm-file')?.click();
+      return;
+    }
+    if (act === 'pick-group-file') {
+      $('#gfile')?.click();
+      return;
+    }
+    if (act === 'drop-attach') {
+      state.attach = null;
+      renderAttachPill();
+      return;
+    }
+    if (act === 'drop-gattach') {
+      state.gattach = null;
+      renderAttachPill();
+      return;
+    }
     if (act === 'send-reply') {
       sendReply();
       return;
@@ -2383,6 +2475,23 @@ function bindGlobalEvents() {
       state.huePreview = Number(t.value);
       const prev = $('#hue-preview');
       if (prev) prev.innerHTML = avatarHTML({ avatarHue: Number(t.value), displayName: state.me.displayName }, 'xl');
+    }
+  });
+
+  /* file pickers (delegated) */
+  document.addEventListener('change', async (e) => {
+    const t = e.target;
+    if (t.id !== 'dm-file' && t.id !== 'gfile') return;
+    const file = t.files && t.files[0];
+    t.value = '';
+    if (!file) return;
+    try {
+      const uploaded = await uploadAttachment(file);
+      if (t.id === 'dm-file') state.attach = uploaded;
+      else state.gattach = uploaded;
+      renderAttachPill();
+    } catch (err) {
+      toast({ title: '上传失败', body: err.message });
     }
   });
 

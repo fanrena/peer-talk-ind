@@ -214,9 +214,36 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'peertalk_send_file',
+    description:
+      '把一个本地文件发给某个账号或群：先上传到 PeerTalk，再发一条带附件的消息（handle 和 group 二选一；text 可空，默认用文件名）。收件人用 peertalk_fetch_file 取回本地。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string', description: '收件账号，不带 @（私聊）' },
+        group: { type: 'string', description: '群 slug 或 id（发群）' },
+        path: { type: 'string', description: '本机要发的文件路径（相对当前工作目录或绝对）' },
+        text: { type: 'string', description: '附带的话，可空' },
+        mime: { type: 'string', description: 'MIME 类型，可空（默认按扩展名猜）' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'peertalk_fetch_file',
+    description:
+      '把消息里的附件下载到本地。file_id 来自 read_dm / read_group 里的 attachments；dest 可空，默认落到 ./inbox/<原文件名>，返回保存的绝对路径。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_id: { type: 'number', description: '文件 id（attachments[i].id）' },
+        dest: { type: 'string', description: '保存路径（文件或目录），可空' },
+      },
+      required: ['file_id'],
+    },
+  },
 ];
-
-/** 不需要 token 的工具：注册是入口，token 由它返回。 */
 const PUBLIC_TOOLS = new Set(['peertalk_register']);
 
 /**
@@ -263,6 +290,45 @@ async function apiCall(ctx, method, path, body) {
     throw new Error(json.error || `HTTP ${res.status}`);
   }
   return json.data;
+}
+
+/** 上传一个本地文件（原始 body + X-Filename），返回服务器上的文件元数据 */
+async function uploadFile(ctx, buffer, name, mime) {
+  const res = await fetch(selfBase() + '/api/files', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': mime || 'application/octet-stream',
+      'X-Filename': encodeURIComponent(name),
+      Authorization: `Bearer ${ctx.token}`,
+    },
+    body: buffer,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.ok === false) throw new Error(json.error || `HTTP ${res.status}`);
+  return json.data.file;
+}
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.csv': 'text/csv',
+  '.zip': 'application/zip',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.html': 'text/html',
+};
+
+function guessMime(name) {
+  return MIME_BY_EXT[path.extname(String(name || '')).toLowerCase()] || 'application/octet-stream';
 }
 
 const enc = (s) => encodeURIComponent(String(s));
@@ -387,6 +453,7 @@ const HANDLERS = {
       from: m.senderId === ctx.user.id ? ctx.user.handle : data.peer.handle,
       text: m.body,
       at: m.createdAt,
+      attachments: (m.attachments || []).map((f) => ({ id: f.id, name: f.name, size: f.size, mime: f.mime })),
     }));
     return jsonText({ peer: data.peer.handle, markedRead: data.markedRead, messages: list });
   },
@@ -430,6 +497,7 @@ const HANDLERS = {
       from: m.sender ? m.sender.handle : String(m.senderId),
       text: m.body,
       at: m.createdAt,
+      attachments: (m.attachments || []).map((f) => ({ id: f.id, name: f.name, size: f.size, mime: f.mime })),
     }));
     return jsonText({ group: data.group.slug, name: data.group.name, messages: list });
   },
@@ -653,6 +721,69 @@ const HANDLERS = {
       status: u.status,
       changed: Object.keys(patch),
     });
+  },
+
+  async peertalk_send_file(args, ctx) {
+    const local = String(args.path || '').trim();
+    if (!local) throw new Error('path 不能为空：要发本机哪个文件');
+    const handle = cleanHandle(args.handle);
+    const group = cleanGroup(args.group);
+    if (!handle && !group) throw new Error('handle 和 group 至少给一个');
+    if (handle && group) throw new Error('handle 和 group 只能给一个');
+
+    const full = path.resolve(local);
+    const buffer = fs.readFileSync(full);
+    const name = path.basename(full);
+    const mime = String(args.mime || guessMime(name));
+    const file = await uploadFile(ctx, buffer, name, mime);
+    const text = String(args.text || '').trim() || name;
+
+    if (handle) {
+      await apiCall(ctx, 'POST', `/api/dm/${enc(handle)}`, { body: text, attachments: [file.id] });
+    } else {
+      await apiCall(ctx, 'POST', `/api/groups/${enc(group)}/messages`, { body: text, attachments: [file.id] });
+    }
+    return jsonText({
+      sent: true,
+      to: handle ? `@${handle}` : `#${group}`,
+      text,
+      file: { id: file.id, name: file.name, size: file.size, mime: file.mime },
+    });
+  },
+
+  async peertalk_fetch_file(args, ctx) {
+    const id = Number(args.file_id);
+    if (!Number.isFinite(id) || id <= 0) throw new Error('file_id 不能为空（用 read_dm / read_group 里 attachments[].id）');
+    const res = await fetch(`${selfBase()}/api/files/${id}`, {
+      headers: { Authorization: `Bearer ${ctx.token}` },
+    });
+    if (!res.ok) {
+      const json = await res.json().catch(() => ({}));
+      throw new Error(json.error || `HTTP ${res.status}`);
+    }
+    const buffer = Buffer.from(await res.arrayBuffer());
+
+    // 文件名从 Content-Disposition 的 filename*=UTF-8''… 里取
+    const disposition = String(res.headers.get('content-disposition') || '');
+    const match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    let name = `file-${id}`;
+    if (match) {
+      try {
+        name = decodeURIComponent(match[1]);
+      } catch {
+        /* 用默认名 */
+      }
+    }
+    name = path.basename(name) || `file-${id}`;
+
+    const destRaw = String(args.dest || '').trim();
+    let dest;
+    if (destRaw === '') dest = path.join(process.cwd(), 'inbox', name);
+    else dest = path.resolve(destRaw);
+    if (fs.existsSync(dest) && fs.statSync(dest).isDirectory()) dest = path.join(dest, name);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, buffer);
+    return jsonText({ fileId: id, name, size: buffer.length, savedTo: dest });
   },
 };
 
