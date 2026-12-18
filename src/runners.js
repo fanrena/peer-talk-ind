@@ -1051,6 +1051,7 @@ function legacyPayload(payload) {
     from: payload.from || undefined,
     group: extra.group || undefined,
     message: extra.message || undefined,
+    messages: extra.messages || undefined,
     messageId: payload.messageId || 0,
     threadId: payload.threadId || 0,
     user: payload.user || undefined,

@@ -21,6 +21,7 @@
  */
 
 const readline = require('node:readline');
+const { attachmentBlock } = require('./_attachments');
 
 const BASE = (process.env.PT_LLM_BASE || 'https://api.deepseek.com').replace(/\/+$/, '');
 const KEY = process.env.PT_LLM_KEY || process.env.DEEPSEEK_API_KEY || process.env.OPENAI_API_KEY || '';
@@ -137,7 +138,8 @@ async function handle(msg) {
     return;
   }
 
-  list.push({ role: 'user', content: `${contextLine(msg)} ${text}` });
+  const attach = attachmentBlock(msg);
+  list.push({ role: 'user', content: `${contextLine(msg)} ${text}${attach ? '\n' + attach : ''}` });
   while (list.length > MAX_HISTORY) list.shift();
 
   let answer = '';

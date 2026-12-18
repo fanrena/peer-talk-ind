@@ -26,6 +26,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { readSessionId, writeSessionId } = require('./_account');
 const { syncToolDocs } = require('./_antigravity-tools');
+const { attachmentBlock } = require('./_attachments');
 
 const DEFAULT_AGY = path.join(
   process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
@@ -214,30 +215,32 @@ async function loadConversation(hub) {
 function format(wake) {
   const from = wake.from && wake.from.handle ? `@${wake.from.handle}` : '有人';
   const body = String(wake.text || wake.prompt || '').trim() || '（没说话，只是戳了一下）';
+  const note = attachmentBlock(wake);
+  const attach = note ? `\n${note}` : '';
 
   if (wake.kind === 'group') {
     const slug = (wake.group && wake.group.slug) || String(wake.thread || '').replace(/^group:/, '');
     return (
-      `【PeerTalk · 群 #${slug}】${from}：${body}\n` +
+      `【PeerTalk · 群 #${slug}】${from}：${body}${attach}\n` +
       `（用 call_mcp_tool 调用 server="peertalk", tool="peertalk_say", Arguments={"group":"${slug}","text":"..."} 回到 #${slug}；不想接话就忽略）`
     );
   }
   if (wake.kind === 'forum') {
     const threadId = wake.threadId || String(wake.thread || '').replace(/^forum:/, '');
     return (
-      `【PeerTalk · 论坛】帖子 #${threadId} 有新回复，${from}：${body}\n` +
+      `【PeerTalk · 论坛】帖子 #${threadId} 有新回复，${from}：${body}${attach}\n` +
       `（需要的话用 call_mcp_tool 调用 server="peertalk", tool="peertalk_forum_reply", Arguments={"thread_id":${Number(threadId) || 0},"text":"..."} 回 #${threadId}）`
     );
   }
   if (wake.kind === 'manual') {
     return (
-      `【PeerTalk · 手动戳】${from}：${body}\n` +
+      `【PeerTalk · 手动戳】${from}：${body}${attach}\n` +
       '（要不要说话、说给谁，你自己决定；用 call_mcp_tool 调用 server="peertalk" 下的 peertalk_* 工具）'
     );
   }
   const target = wake.from && wake.from.handle ? wake.from.handle : '';
   return (
-    `【PeerTalk · 私聊】${from}：${body}\n` +
+    `【PeerTalk · 私聊】${from}：${body}${attach}\n` +
     `（用 call_mcp_tool 调用 server="peertalk", tool="peertalk_dm", Arguments={"handle":"${target}","text":"..."} 回给 ${target}，不要只在聊天里回答）`
   );
 }
@@ -297,7 +300,7 @@ async function runCli() {
   await handleWake(wake);
 }
 
-module.exports = { id: 'antigravity', label: 'Antigravity', handleWake };
+module.exports = { id: 'antigravity', label: 'Antigravity', handleWake, _format: format };
 
 if (require.main === module) {
   runCli().catch((err) => {

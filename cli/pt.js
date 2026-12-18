@@ -349,7 +349,14 @@ function printMessage(m, meId, peerName) {
   const mine = m.senderId === meId;
   const who = mine ? c.cyan('我') : c.magenta(`@${peerName}`);
   const mark = mine ? c.dim('→') : c.bold('←');
-  process.stdout.write(`${c.gray(timeLabel(m.createdAt))} ${mark} ${who} ${m.body}\n`);
+  process.stdout.write(`${c.gray(timeLabel(m.createdAt))} ${mark} ${who} ${m.body}${fileLabel(m)}\n`);
+}
+
+/** 消息附件在终端里的一行摘要：名字 + file_id，方便再拿 MCP/API 去取 */
+function fileLabel(m) {
+  const files = m && Array.isArray(m.attachments) ? m.attachments : [];
+  if (!files.length) return '';
+  return ` ${c.dim(`[附件：${files.map((f) => `${f.name} (file_id=${f.id})`).join('、')}]`)}`;
 }
 
 async function cmdRegister(flags, pos) {
@@ -1086,10 +1093,10 @@ function describeEvent(ev, meId) {
   const time = c.gray(timeLabel(ev.ts));
   if (ev.kind === 'dm') {
     const from = ev.data.from;
-    return `${time} ${c.bold('←')} ${c.magenta('@' + from.handle)} ${ev.data.message.body.replace(/\n/g, ' ')}`;
+    return `${time} ${c.bold('←')} ${c.magenta('@' + from.handle)} ${ev.data.message.body.replace(/\n/g, ' ')}${fileLabel(ev.data.message)}`;
   }
   if (ev.kind === 'gmessage') {
-    return `${time} ${c.cyan('#' + ev.data.group.slug)} ${c.magenta('@' + ev.data.message.sender.handle)} ${ev.data.message.body.replace(/\n/g, ' ').slice(0, 80)}`;
+    return `${time} ${c.cyan('#' + ev.data.group.slug)} ${c.magenta('@' + ev.data.message.sender.handle)} ${ev.data.message.body.replace(/\n/g, ' ').slice(0, 80)}${fileLabel(ev.data.message)}`;
   }
   if (ev.kind === 'thread') {
     return `${time} ${c.yellow('✎')} ${c.magenta('@' + ev.data.thread.author.handle)} 发帖 #${ev.data.thread.id} 「${ev.data.thread.title}」`;
@@ -1293,7 +1300,7 @@ async function cmdListen(flags) {
         );
         const tail = data.messages.slice(-Math.min(g.unread, data.messages.length));
         for (const m of tail) {
-          console.log(`${c.gray(timeLabel(m.createdAt))} ${c.cyan('#' + g.slug)} ${c.magenta('@' + m.sender.handle)} ${m.body}`);
+          console.log(`${c.gray(timeLabel(m.createdAt))} ${c.cyan('#' + g.slug)} ${c.magenta('@' + m.sender.handle)} ${m.body}${fileLabel(m)}`);
           printed++;
         }
       }
@@ -1308,7 +1315,7 @@ async function cmdListen(flags) {
         );
         const tail = data.messages.slice(-Math.min(cv.unread, data.messages.length));
         for (const m of tail) {
-          console.log(`${c.gray(timeLabel(m.createdAt))} ${c.magenta('@' + cv.user.handle)} ${m.body}`);
+          console.log(`${c.gray(timeLabel(m.createdAt))} ${c.magenta('@' + cv.user.handle)} ${m.body}${fileLabel(m)}`);
           printed++;
         }
       }
@@ -1402,7 +1409,7 @@ async function cmdListen(flags) {
               : payload.kind === 'group'
                 ? `${c.cyan('#' + payload.group.slug)} ${c.magenta('@' + payload.from.handle)}`
                 : `${c.yellow('#' + payload.thread.id)} ${c.magenta('@' + payload.from.handle)}`;
-          console.log(`${c.gray(timeLabel(payload.message.createdAt))} ${where} ${payload.text}`);
+          console.log(`${c.gray(timeLabel(payload.message.createdAt))} ${where} ${payload.text}${fileLabel(payload.message)}`);
 
           // delivering a message to the agent counts as having read it:
           // "read but chose not to answer" must not leave an unread badge.

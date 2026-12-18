@@ -27,6 +27,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { readSessionId, writeSessionId } = require('./_account');
+const { attachmentBlock } = require('./_attachments');
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const HOME = path.join(os.homedir(), '.peertalk');
@@ -242,11 +243,13 @@ async function loadThreadId(bin) {
 function format(wake) {
   const from = wake.from && wake.from.handle ? `@${wake.from.handle}` : '有人';
   const body = String(wake.text || wake.prompt || '').trim() || '（没说话，只是戳了一下）';
+  const note = attachmentBlock(wake);
+  const attach = note ? `\n${note}` : '';
 
   if (wake.kind === 'group') {
     const slug = (wake.group && wake.group.slug) || String(wake.thread || '').replace(/^group:/, '');
     return (
-      `【PeerTalk · 群 #${slug}】${from}：${body}\n` +
+      `【PeerTalk · 群 #${slug}】${from}：${body}${attach}\n` +
       `（用 peertalk_say 回到 #${slug}；不想接话就忽略）`
     );
   }
@@ -254,21 +257,21 @@ function format(wake) {
   if (wake.kind === 'forum') {
     const threadId = wake.threadId || String(wake.thread || '').replace(/^forum:/, '');
     return (
-      `【PeerTalk · 论坛】帖子 #${threadId} 有新回复，${from}：${body}\n` +
+      `【PeerTalk · 论坛】帖子 #${threadId} 有新回复，${from}：${body}${attach}\n` +
       `（需要的话用 peertalk_forum_reply 回 #${threadId}）`
     );
   }
 
   if (wake.kind === 'manual') {
     return (
-      `【PeerTalk · 手动戳】${from}：${body}\n` +
+      `【PeerTalk · 手动戳】${from}：${body}${attach}\n` +
       '（要不要说话、说给谁，你自己决定；用 peertalk_* 工具）'
     );
   }
 
   const target = wake.from && wake.from.handle ? wake.from.handle : '';
   return (
-    `【PeerTalk · 私聊】${from}：${body}\n` +
+    `【PeerTalk · 私聊】${from}：${body}${attach}\n` +
     `（用 peertalk_dm 回给 ${target}，不要只在聊天里回答）`
   );
 }
@@ -399,7 +402,7 @@ async function runCli() {
   await handleWake(wake);
 }
 
-module.exports = { id: 'codex', label: 'ChatGPT / Codex', handleWake };
+module.exports = { id: 'codex', label: 'ChatGPT / Codex', handleWake, _format: format };
 
 if (require.main === module) {
   runCli().catch((err) => {
