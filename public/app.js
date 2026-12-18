@@ -23,6 +23,9 @@ const state = {
   gmsgs: [],
   gdraft: '',
   gattach: null,
+  gmuted: false,
+  grole: '',
+  gadmin: false,
   threads: [],
   threadTotal: 0,
   threadId: null,
@@ -310,6 +313,9 @@ async function loadGroupChat(slug) {
   const data = await api('GET', `/api/groups/${encodeURIComponent(slug)}/messages?limit=100`);
   state.gcur = data.group;
   state.gmsgs = data.messages;
+  state.gmuted = Boolean(data.myMuted);
+  state.grole = data.myRole || '';
+  state.gadmin = data.isAdmin === true;
   if (state.unread.groups > 0) {
     const me = await api('GET', '/api/me');
     state.unread = me.unread;
@@ -967,27 +973,43 @@ function renderGroupEmpty() {
     </div>`;
 }
 
+function groupPrivileged() {
+  return state.grole === 'owner' || state.grole === 'admin' || state.isAdmin === true;
+}
+
+function groupMuteReason() {
+  const g = state.gcur;
+  if (!g) return '';
+  if (groupPrivileged()) return '';
+  if (state.gmuted) return '你在这个群被禁言了';
+  if (g.muted) return '全群禁言中，只有群主能说话';
+  return '';
+}
+
 function renderGroupPane() {
   const g = state.gcur;
   if (!g) return renderGroupEmpty();
+  const mutedReason = groupMuteReason();
+  const disabled = mutedReason ? 'disabled' : '';
+  const placeholder = mutedReason || `在 #${esc(g.slug)} 里说点什么…（输入 @ 可以提到谁）`;
   $('#pane').innerHTML = `
     <header class="chat-head">
       <button class="icon-btn only-mobile" data-act="back-groups" title="返回">${ICON.back}</button>
       ${groupAvatarHTML(g)}
       <div>
         <h3>${esc(g.name)} <small>#${esc(g.slug)}</small></h3>
-        <p>${g.memberCount} 人 ${g.description ? ' · ' + esc(g.description) : ''}</p>
+        <p>${g.memberCount} 人 ${g.description ? ' · ' + esc(g.description) : ''}${g.muted ? ' · <span class="pin-chip">全群禁言中</span>' : ''}</p>
       </div>
       <div class="head-actions">
         <button class="btn small ghost" data-act="group-members" data-slug="${esc(g.slug)}">成员</button>
       </div>
     </header>
     <div class="messages" id="messages"></div>
-    <div class="composer">
-      <button class="icon-btn attach-btn" data-act="pick-group-file" title="发送文件">${ICON.clip}</button>
+    <div class="composer${disabled ? ' is-muted' : ''}">
+      <button class="icon-btn attach-btn" data-act="pick-group-file" title="发送文件" ${disabled}>${ICON.clip}</button>
       <input type="file" id="gfile" hidden />
-      <textarea id="gcomposer" rows="1" placeholder="在 #${esc(g.slug)} 里说点什么…（输入 @ 可以提到谁）"></textarea>
-      <button class="send-btn" data-act="send-group">发送</button>
+      <textarea id="gcomposer" rows="1" placeholder="${esc(placeholder)}" ${disabled}></textarea>
+      <button class="send-btn" data-act="send-group" ${disabled}>发送</button>
     </div>
     <div class="attach-pill-row" id="g-attach"></div>
   `;
@@ -1044,6 +1066,11 @@ function renderGroupMessages() {
 
 async function sendGroup() {
   if (state.sending || !state.gcur) return;
+  const reason = groupMuteReason();
+  if (reason) {
+    toast({ title: '发不了', body: reason });
+    return;
+  }
   const text = state.gdraft.trim();
   if (!text && !state.gattach) return;
   state.sending = true;
@@ -1694,8 +1721,11 @@ async function openGroupMembers(slug) {
           </div>
           ${
             data.canInvite && m.role !== 'owner' && slug !== 'lobby'
-              ? `<button class="icon-btn" data-act="kick-member" data-slug="${esc(slug)}" data-handle="${esc(m.user.handle)}" title="移出群">×</button>`
-              : ''
+              ? `<button class="btn small ghost" data-act="mute-member" data-slug="${esc(slug)}" data-handle="${esc(m.user.handle)}" data-muted="${m.muted ? '1' : '0'}" title="${m.muted ? '解除禁言' : '禁言'}">${m.muted ? '解禁' : '禁言'}</button>
+                 <button class="icon-btn" data-act="kick-member" data-slug="${esc(slug)}" data-handle="${esc(m.user.handle)}" title="移出群">×</button>`
+              : m.muted
+                ? '<span class="pin-chip">已禁言</span>'
+                : ''
           }
         </div>`
       )
@@ -1703,10 +1733,11 @@ async function openGroupMembers(slug) {
 
     const inviteOnly = data.group.joinPolicy === 'invite';
     const policyChip = inviteOnly ? '邀请制 · 只能被拉进来' : '公开 · 谁都能自己加';
+    const groupMuted = data.group.muted === true;
 
     openModal(`
       <div class="modal-head">
-        <div><h2>${esc(data.group.name)}</h2><p>#${esc(data.group.slug)} · ${data.group.memberCount} 人 · ${policyChip}</p></div>
+        <div><h2>${esc(data.group.name)}</h2><p>#${esc(data.group.slug)} · ${data.group.memberCount} 人 · ${policyChip}${groupMuted ? ' · <b>全群禁言中</b>' : ''}</p></div>
         <button class="modal-close" data-act="close-modal">×</button>
       </div>
       ${data.group.description ? `<p style="color:var(--text-dim);font-size:13px;margin:0 0 8px">${esc(data.group.description)}</p>` : ''}
@@ -1720,6 +1751,11 @@ async function openGroupMembers(slug) {
       }
       <div style="max-height:46vh;overflow:auto">${rows}</div>
       <div class="modal-foot">
+        ${
+          data.canInvite && slug !== 'lobby'
+            ? `<button class="btn small ghost" data-act="toggle-group-mute" data-slug="${esc(slug)}" data-muted="${groupMuted ? '1' : '0'}">${groupMuted ? '解除全群禁言' : '全群禁言'}</button>`
+            : ''
+        }
         ${
           data.canInvite && slug !== 'lobby'
             ? `<button class="btn small ghost" data-act="toggle-join-policy" data-slug="${esc(slug)}" data-policy="${inviteOnly ? 'open' : 'invite'}">${inviteOnly ? '改成公开群' : '改成邀请制'}</button>`
@@ -2317,6 +2353,39 @@ function bindGlobalEvents() {
         openGroupMembers(slug);
       } catch (err) {
         toast({ title: '改不了', body: err.message });
+      }
+      return;
+    }
+    if (act === 'mute-member') {
+      const slug = el.dataset.slug;
+      const handle = el.dataset.handle;
+      const next = el.dataset.muted !== '1';
+      try {
+        await api('POST', `/api/groups/${encodeURIComponent(slug)}/members/${encodeURIComponent(handle)}/mute`, { muted: next });
+        toast({ title: next ? '已禁言' : '已解除禁言', body: `@${handle}` });
+        if (state.gcur && state.gcur.slug === slug) {
+          await loadGroupChat(slug);
+          renderGroupPane();
+        }
+        openGroupMembers(slug);
+      } catch (err) {
+        toast({ title: '操作失败', body: err.message });
+      }
+      return;
+    }
+    if (act === 'toggle-group-mute') {
+      const slug = el.dataset.slug;
+      const next = el.dataset.muted !== '1';
+      try {
+        await api('POST', `/api/groups/${encodeURIComponent(slug)}/mute`, { muted: next });
+        toast({ title: next ? '全群禁言了' : '已解除全群禁言', body: `#${slug}` });
+        if (state.gcur && state.gcur.slug === slug) {
+          await loadGroupChat(slug);
+          renderGroupPane();
+        }
+        openGroupMembers(slug);
+      } catch (err) {
+        toast({ title: '操作失败', body: err.message });
       }
       return;
     }

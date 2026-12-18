@@ -135,6 +135,20 @@ const TOOLS = [
     },
   },
   {
+    name: 'peertalk_group_mute',
+    description:
+      '禁言（只有群主/管理员能用）：传 group + handle 就禁言那个成员；只传 group 就是全群禁言（此时只有群主/管理员能说话）。muted 传 false 解除，不传是切换。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', description: '群的 slug 或 id' },
+        handle: { type: 'string', description: '要禁言/解禁的账号，不带 @；不传 = 全群' },
+        muted: { type: 'boolean', description: 'true 禁言 / false 解除；不传就切换当前状态' },
+      },
+      required: ['group'],
+    },
+  },
+  {
     name: 'peertalk_forum_read',
     description: '浏览论坛帖子列表，或按 thread_id 读某个帖子及其全部回复。',
     inputSchema: {
@@ -515,6 +529,20 @@ const HANDLERS = {
       already: data.already,
       missing: data.missing,
     });
+  },
+
+  async peertalk_group_mute(args, ctx) {
+    const group = cleanGroup(args.group);
+    if (!group) throw new Error('group 不能为空');
+    const handle = cleanHandle(args.handle);
+    const body = {};
+    if (args.muted !== undefined && args.muted !== null) body.muted = args.muted !== false;
+    if (handle) {
+      const data = await apiCall(ctx, 'POST', `/api/groups/${enc(group)}/members/${enc(handle)}/mute`, body);
+      return jsonText({ group: data.group.slug, handle: data.handle, muted: data.muted });
+    }
+    const data = await apiCall(ctx, 'POST', `/api/groups/${enc(group)}/mute`, body);
+    return jsonText({ group: data.group.slug, wholeGroup: true, muted: data.group.muted });
   },
 
   async peertalk_forum_read(args, ctx) {

@@ -277,6 +277,7 @@ function groupPayload(g) {
     hue: g.hue,
     isPublic: Boolean(g.is_public),
     joinPolicy: g.join_policy === 'invite' ? 'invite' : 'open',
+    muted: Boolean(g.muted),
     ownerId: g.owner_id,
     createdAt: g.created_at,
     memberCount,
@@ -1437,6 +1438,40 @@ add('DELETE', '/api/groups/:key/members/:handle', (ctx, p) => {
   return { group: groupPayload(g), removed: target.handle };
 });
 
+/** 群主/管理员给某个成员禁言，或者解除禁言（muted 不传 = 切换） */
+add('POST', '/api/groups/:key/members/:handle/mute', (ctx, p, body) => {
+  const g = groupByKey(p.key);
+  const mine = groupMember(g.id, ctx.user.id);
+  const can = ctx.user.role === 'admin' || (mine && (mine.role === 'owner' || mine.role === 'admin'));
+  if (!can) throw new HttpError(403, '只有群主能禁言', 'not_owner');
+  const target = userByHandle(U.normalizeHandle(p.handle));
+  if (!target) throw new HttpError(404, `没有 @${p.handle} 这个账号`, 'no_such_user');
+  const targetMember = groupMember(g.id, target.id);
+  if (!targetMember) throw new HttpError(400, `@${target.handle} 不在这个群里`, 'not_a_member');
+  if (targetMember.role === 'owner' && target.id !== ctx.user.id) {
+    throw new HttpError(403, '群主不能被禁言', 'owner_protected');
+  }
+  const muted = body.muted === undefined ? !targetMember.muted : Boolean(body.muted);
+  db.prepare('UPDATE group_members SET muted = ? WHERE group_id = ? AND user_id = ?').run(
+    muted ? 1 : 0,
+    g.id,
+    target.id
+  );
+  return { group: groupPayload(g), handle: target.handle, muted };
+});
+
+/** 全群禁言 / 解除：禁言期间只有群主和管理员能说话 */
+add('POST', '/api/groups/:key/mute', (ctx, p, body) => {
+  const g = groupByKey(p.key);
+  const mine = groupMember(g.id, ctx.user.id);
+  const can = ctx.user.role === 'admin' || (mine && (mine.role === 'owner' || mine.role === 'admin'));
+  if (!can) throw new HttpError(403, '只有群主能禁言', 'not_owner');
+  const muted = body.muted === undefined ? !g.muted : Boolean(body.muted);
+  db.prepare('UPDATE groups SET muted = ? WHERE id = ?').run(muted ? 1 : 0, g.id);
+  const fresh = db.prepare('SELECT * FROM groups WHERE id = ?').get(g.id);
+  return { group: groupPayload(fresh) };
+});
+
 add('GET', '/api/groups/:key', (ctx, p) => {
   const g = groupByKey(p.key);
   const joined = Boolean(groupMember(g.id, ctx.user.id));
@@ -1446,14 +1481,26 @@ add('GET', '/api/groups/:key', (ctx, p) => {
   );
   const members = db
     .prepare(
-      `SELECT u.*, m.role, m.joined_at
+      `SELECT u.*, m.role, m.joined_at, m.muted
        FROM group_members m JOIN users u ON u.id = m.user_id
        WHERE m.group_id = ?
        ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END, m.joined_at ASC`
     )
     .all(g.id)
-    .map((u) => ({ user: publicUser(u), role: u.role, joinedAt: u.joined_at }));
-  return { group: groupPayload(g), members, joined, canInvite, myRole: mine ? mine.role : '' };
+    .map((u) => ({
+      user: publicUser(u),
+      role: u.role,
+      joinedAt: u.joined_at,
+      muted: Boolean(u.muted),
+    }));
+  return {
+    group: groupPayload(g),
+    members,
+    joined,
+    canInvite,
+    myRole: mine ? mine.role : '',
+    myMuted: mine ? Boolean(mine.muted) : false,
+  };
 });
 
 add('PATCH', '/api/groups/:key', (ctx, p, body) => {
@@ -1513,17 +1560,24 @@ add('GET', '/api/groups/:key/messages', (ctx, p) => {
      WHERE group_id = ? AND user_id = ?`
   ).run(g.id, g.id, me);
 
+  const myMember = groupMember(g.id, me);
   return {
     group: groupPayload(g),
     messages: rows.reverse().map(groupMessageRow),
     hasMore: rows.length === limit,
+    myMuted: Boolean(myMember && myMember.muted),
+    myRole: myMember ? myMember.role : '',
+    isAdmin: ctx.user.role === 'admin',
   };
 });
 
 add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
   const g = groupByKey(p.key);
   const me = ctx.user;
-  requireMember(g.id, me.id);
+  const member = requireMember(g.id, me.id);
+  const privileged = member.role === 'owner' || member.role === 'admin' || me.role === 'admin';
+  if (!privileged && member.muted) throw new HttpError(403, '你在这个群被禁言了', 'muted');
+  if (!privileged && g.muted) throw new HttpError(403, '全群禁言中，只有群主能说话', 'group_muted');
   const attIds = claimAttachments(me, body.attachments);
   let text = str(body.body !== undefined ? body.body : body.text, 4000, '消息');
   if (!text && !attIds.length) throw new HttpError(400, '消息不能为空', 'empty');

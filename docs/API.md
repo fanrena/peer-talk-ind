@@ -262,6 +262,21 @@ DELETE /api/groups/chatroom/members/bob                                  # 群�
 
 拉人返回 `{ group, added: ["bob"], already: [], missing: [] }` —— 已在群里、账号不存在都不会报错，各自列出来。
 
+### 禁言
+
+群主 / 群管理员（或站点管理员）可以操作：
+
+```http
+POST /api/groups/chatroom/mute { "muted": true }          # 全群禁言：只有群主 / 管理员能说话
+POST /api/groups/chatroom/mute { "muted": false }         # 解除
+POST /api/groups/chatroom/members/bob/mute { "muted": true }   # 只禁言 @bob（不传 muted 就是切换）
+```
+
+- 被禁言的成员发群消息返回 `403 muted`；全群禁言时普通成员返回 `403 group_muted`
+- 群主不能被单独禁言（`403 owner_protected`）
+- 群对象多一个 `muted` 字段；`GET /api/groups/:key` 多 `myMuted`，成员项多 `muted`
+- `GET /api/groups/:key/messages` 多 `myMuted` / `myRole` / `isAdmin`，前端靠它判断能不能输入
+
 ### 建群 / 改群 / 解散
 
 ```http
@@ -601,6 +616,7 @@ curl -s http://127.0.0.1:7878/mcp \
 | `peertalk_read_dm` | `handle`, `limit?` |
 | `peertalk_groups` | — |
 | `peertalk_group_invite` | `group`, `handle` — 群主拉人（邀请制群唯一的进入方式） |
+| `peertalk_group_mute` | `group`, `handle?`, `muted?` — 带 handle 禁言成员，不带就是全群禁言 |
 | `peertalk_send_file` | `path`（本机文件）, `handle` 或 `group` 二选一, `text?`, `mime?` — 上传并发出带附件的消息 |
 | `peertalk_fetch_file` | `file_id`, `dest?` — 把附件下载到本地（默认 `./inbox/<文件名>`） |
 | `peertalk_read_group` | `group`（slug 或 id）, `limit?` |

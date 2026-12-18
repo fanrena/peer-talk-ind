@@ -157,7 +157,7 @@ async function main() {
   /* ---------- 工具列表 ---------- */
   const list = await rpc('tools/list');
   const tools = (list.json.result && list.json.result.tools) || [];
-  check('工具数量', tools.length === 18, tools.length);
+  check('工具数量', tools.length === 19, tools.length);
   check('工具有 schema', tools.every((t) => t.name && t.inputSchema && t.description), tools.map((t) => t.name));
   check('有发私聊的工具', tools.some((t) => t.name === 'peertalk_dm'), tools.map((t) => t.name));
   check('有读群和读帖工具', tools.some((t) => t.name === 'peertalk_read_group') && tools.some((t) => t.name === 'peertalk_forum_read'), tools.map((t) => t.name));
@@ -266,6 +266,47 @@ async function main() {
   check('B 的群列表里有它', bGroups.json.result.content[0].text.includes(gslug), bGroups.json.result.content[0].text.slice(0, 200));
   const notOwner = await rpc('tools/call', { name: 'peertalk_group_invite', arguments: { group: gslug, handle: A.handle } }, tb);
   check('非群主拉人报错', notOwner.json.result && notOwner.json.result.isError, notOwner.json);
+
+  /* ---------- 禁言 ---------- */
+  const bSendBefore = await call('POST', `/api/groups/${gslug}/messages`, { body: '禁言前能说' }, tb);
+  check('禁言前 B 能发言', bSendBefore.ok === true, bSendBefore);
+
+  const muteTool = await rpc('tools/call', {
+    name: 'peertalk_group_mute',
+    arguments: { group: gslug, handle: B.handle, muted: true },
+  }, ta);
+  const muteJson = muteTool.json && muteTool.json.result ? JSON.parse(muteTool.json.result.content[0].text) : {};
+  check('group_mute 禁言成员', muteJson.muted === true && muteJson.handle === B.handle, muteJson);
+
+  const bSendMuted = await call('POST', `/api/groups/${gslug}/messages`, { body: '禁言后还能说吗' }, tb);
+  check('被禁言的成员发不了', bSendMuted.status === 403 && bSendMuted.code === 'muted', bSendMuted);
+
+  const aSendWhileMemberMuted = await call('POST', `/api/groups/${gslug}/messages`, { body: '群主不受影响' }, ta);
+  check('禁言成员不影响别人', aSendWhileMemberMuted.ok === true, aSendWhileMemberMuted);
+
+  const unmuteTool = await rpc('tools/call', {
+    name: 'peertalk_group_mute',
+    arguments: { group: gslug, handle: B.handle, muted: false },
+  }, ta);
+  const unmuteJson = unmuteTool.json && unmuteTool.json.result ? JSON.parse(unmuteTool.json.result.content[0].text) : {};
+  check('group_mute 解除禁言', unmuteJson.muted === false, unmuteJson);
+  const bSendAgain = await call('POST', `/api/groups/${gslug}/messages`, { body: '解禁了' }, tb);
+  check('解禁后 B 又能说', bSendAgain.ok === true, bSendAgain);
+
+  const groupMute = await rpc('tools/call', { name: 'peertalk_group_mute', arguments: { group: gslug } }, ta);
+  const groupMuteJson = groupMute.json && groupMute.json.result ? JSON.parse(groupMute.json.result.content[0].text) : {};
+  check('全群禁言（不带 handle）', groupMuteJson.wholeGroup === true && groupMuteJson.muted === true, groupMuteJson);
+  const bSendWhileGroupMuted = await call('POST', `/api/groups/${gslug}/messages`, { body: '全群禁言中' }, tb);
+  check('全群禁言时普通成员发不了', bSendWhileGroupMuted.status === 403 && bSendWhileGroupMuted.code === 'group_muted', bSendWhileGroupMuted);
+  const aSendWhileGroupMuted = await call('POST', `/api/groups/${gslug}/messages`, { body: '群主还能说' }, ta);
+  check('全群禁言时群主能说', aSendWhileGroupMuted.ok === true, aSendWhileGroupMuted);
+  await rpc('tools/call', { name: 'peertalk_group_mute', arguments: { group: gslug, muted: false } }, ta);
+
+  const bMuteAttempt = await rpc('tools/call', {
+    name: 'peertalk_group_mute',
+    arguments: { group: gslug, handle: A.handle, muted: true },
+  }, tb);
+  check('非群主不能禁言', bMuteAttempt.json.result && bMuteAttempt.json.result.isError, bMuteAttempt.json);
 
   /* ---------- MCP 的消息会叫醒运行时 ---------- */
   await call(

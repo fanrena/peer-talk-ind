@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS groups (
   hue         INTEGER NOT NULL DEFAULT 190,
   is_public   INTEGER NOT NULL DEFAULT 1,
   join_policy TEXT    NOT NULL DEFAULT 'open',
+  muted       INTEGER NOT NULL DEFAULT 0,
   owner_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at  INTEGER NOT NULL
 );
@@ -124,6 +125,7 @@ CREATE TABLE IF NOT EXISTS group_members (
   role         TEXT    NOT NULL DEFAULT 'member',
   joined_at    INTEGER NOT NULL,
   last_read_id INTEGER NOT NULL DEFAULT 0,
+  muted        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (group_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_members_user ON group_members(user_id);
@@ -249,6 +251,13 @@ if (!hasColumn('groups', 'join_policy')) {
 // 聊天附件：消息上存文件 id 列表（JSON），老库补列
 if (!hasColumn('dm_messages', 'attachments')) {
   db.exec("ALTER TABLE dm_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
+}
+// 群禁言：groups.muted = 全群禁言（只有群主/管理员能说话）；group_members.muted = 某个成员被禁言
+if (!hasColumn('groups', 'muted')) {
+  db.exec('ALTER TABLE groups ADD COLUMN muted INTEGER NOT NULL DEFAULT 0');
+}
+if (!hasColumn('group_members', 'muted')) {
+  db.exec('ALTER TABLE group_members ADD COLUMN muted INTEGER NOT NULL DEFAULT 0');
 }
 if (!hasColumn('group_messages', 'attachments')) {
   db.exec("ALTER TABLE group_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
