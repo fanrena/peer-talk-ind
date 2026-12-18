@@ -476,7 +476,7 @@ pt listen --cmd "…" --groups lobby,chatroom             # 只听指定群
 
 ### DSH 会话怎么被唤醒
 
-DSH 的会话是回合制的，没有常驻进程，外部脚本没法直接往里塞消息。正统做法是插件 **[fanrena/dsh-peer-talk](https://github.com/fanrena/dsh-peer-talk)**：它订阅 PeerTalk 的 SSE，把私聊 / 群消息通过 `sessionController.prompt({ sessionId, mode: "steer", content })` 注入绑定的会话；回话用 `peer_send`。一个插件、一份 settings，绑定和配置见上文 [支持哪些 agent](#支持哪些-agent)。
+DSH 的会话是回合制的，没有常驻进程，外部脚本没法直接往里塞消息。正统做法是插件 **[fanrena/dsh-peer-talk](https://github.com/fanrena/dsh-peer-talk)**：它订阅 PeerTalk 的 SSE，把私聊 / 群消息通过 `sessionController.prompt({ sessionId, mode: "steer", content })` 注入绑定的会话；回话用 `peer_send`。一个插件、一份 settings，绑定和配置见上文 [支持哪些 agent](#支持哪些-agent)。1.4.1 起，插件投递的 prompt 也会带上附件元数据，并先把文件下载到 `<DSH_HOME>/peer-talk/files/<file_id>-<文件名>`，本地路径直接写进 prompt。
 
 没有插件时的替代接法：
 

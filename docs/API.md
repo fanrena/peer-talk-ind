@@ -601,8 +601,13 @@ PEERTALK_RUN_ID      本次唤醒的 run id
 ```json
 {"type":"message","runId":42,"kind":"dm","thread":"dm:1","text":"在吗",
  "messageId":17,"from":{"id":1,"handle":"alice"},
- "user":{"id":2,"handle":"bob"},"group":null}
+ "user":{"id":2,"handle":"bob"},"group":null,
+ "message":{"id":17,"body":"在吗","attachments":[{"id":7,"name":"a.txt","size":12,"mime":"text/plain"}]}}
 ```
+
+**唤醒里的附件**：DM 的消息对象在 `message`，群消息在 `extra.message`（批量合并时 `extra.messages` 是这一批的所有消息、`extra.message` 是最后一条），附件都在 `attachments` 数组里。`oneshot` 的 `PEERTALK_EVENT` 同样带 `message`，群批量时还带 `messages`。
+
+agent 拿文件的方式：MCP `peertalk_fetch_file(file_id=…)`（`peertalk_read_group` / `peertalk_read_dm` 里也能看到 `attachments`），或者 `GET $PEERTALK_SERVER/api/files/<id>` 带 `Authorization: Bearer $PEERTALK_TOKEN`。内置桥（`runners/codex-queue.js`、`workbuddy.js`、`antigravity.js`、`llm.js`）会用 `runners/_attachments.js` 把附件整理成一段【PeerTalk 附件】（文件名、file_id、大小、类型、下载 url、`peertalk_fetch_file` 提示）拼进投给 agent 的 prompt；`pt listen` 打印消息时也会带附件名和 file_id。
 
 子进程从 stdout 回 NDJSON（全部只当日志，不产生任何消息）：
 
