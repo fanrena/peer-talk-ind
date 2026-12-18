@@ -298,6 +298,171 @@ async function main() {
   const noAuth = await call('GET', '/api/runs');
   check('运行记录要登录', noAuth.status === 401, noAuth.status);
 
+  /* ---------- 内置运行时：timer / echo / keyword ---------- */
+  const runsBeforeTimer = (await call('GET', `/api/runs?handle=${B.handle}&limit=100`, undefined, ta)).data.runs.length;
+  const timerPut = await call(
+    'PUT',
+    `/api/agents/${B.handle}/runtime`,
+    {
+      kind: 'timer',
+      options: { group: 'lobby', texts: ['定时报到 {time}'], minMs: 1000, maxMs: 1000 },
+      triggers: 'dm,mention',
+    },
+    ta
+  );
+  check(
+    '配 timer 内置运行时（options/nextAt 落库）',
+    timerPut.ok === true &&
+      timerPut.data.binding.kind === 'timer' &&
+      timerPut.data.binding.options.group === 'lobby' &&
+      timerPut.data.binding.options.minMs === 1000 &&
+      timerPut.data.binding.nextAt > Date.now(),
+    timerPut
+  );
+
+  // timer 只由 ticker 叫醒：私聊只落库，不产生 dm 运行
+  const timerDm = await call('POST', `/api/dm/${B.handle}`, { body: 'timer 不该被私聊叫醒' }, ta);
+  check('给 timer 发私聊（只落库）', timerDm.ok === true, timerDm.status);
+
+  const timerStarted = Date.now();
+  const timerMsg = await waitFor(
+    async () => {
+      const data = await call('GET', '/api/groups/lobby/messages?limit=30', undefined, ta);
+      if (!data.ok) return null;
+      return data.data.messages.find((m) => m.senderId === idB && m.body.startsWith('定时报到 ')) || null;
+    },
+    { timeout: 6_000, interval: 100, label: 'timer 到点发群消息' }
+  );
+  const timerElapsed = Date.now() - timerStarted;
+  const timerRun = await waitFor(
+    async () => {
+      const data = await call('GET', `/api/runs?handle=${B.handle}&limit=20`, undefined, ta);
+      if (!data.ok) return null;
+      return (
+        (data.data.runs || []).find(
+          (r) => r.triggerKind === 'timer' && r.status === 'done' && r.threadKey === 'timer:lobby'
+        ) || null
+      );
+    },
+    { timeout: 5_000, interval: 100, label: 'timer 运行 done' }
+  );
+  const afterTimerRuns = (await call('GET', `/api/runs?handle=${B.handle}&limit=100`, undefined, ta)).data.runs;
+  const newTimerRuns = afterTimerRuns.slice(0, Math.max(0, afterTimerRuns.length - runsBeforeTimer));
+  check(
+    'timer 到点往配置的群发消息（约 1~2 秒后）',
+    /^定时报到 \d{2}:\d{2}$/.test(timerMsg.body) && timerElapsed >= 900 && timerElapsed <= 3000,
+    { body: timerMsg.body, timerElapsed }
+  );
+  check(
+    'timer 运行记录 done 且 reply 是发出去的话',
+    timerRun.reply === timerMsg.body && timerRun.prompt === '> #lobby',
+    timerRun
+  );
+  check(
+    'timer 不被私聊叫醒（新记录只有 timer）',
+    newTimerRuns.length >= 1 && newTimerRuns.every((r) => r.triggerKind === 'timer'),
+    newTimerRuns.map((r) => r.triggerKind)
+  );
+
+  /* ---------- echo：私聊按模板回 ---------- */
+  const echoText = '回声：{text} / 来自 {from} / 我是 {me}';
+  const echoPut = await call(
+    'PUT',
+    `/api/agents/${B.handle}/runtime`,
+    { kind: 'echo', options: { text: echoText }, triggers: 'dm,mention', cooldownMs: 0 },
+    ta
+  );
+  check(
+    '配 echo 内置运行时（nextAt 清零）',
+    echoPut.ok === true &&
+      echoPut.data.binding.kind === 'echo' &&
+      echoPut.data.binding.options.text === echoText &&
+      echoPut.data.binding.nextAt === 0,
+    echoPut
+  );
+  const echoDm = await call('POST', `/api/dm/${B.handle}`, { body: 'ping echo' }, ta);
+  check('给 echo 发私聊', echoDm.ok === true, echoDm.status);
+  const echoExpected = `回声：ping echo / 来自 ${A.handle} / 我是 ${B.handle}`;
+  const echoReply = await waitFor(
+    async () => {
+      const fromBot = await messagesFrom(ta, B.handle, idB);
+      return fromBot.find((m) => m.body === echoExpected) || null;
+    },
+    { timeout: 5_000, interval: 100, label: 'echo 按模板回私聊' }
+  );
+  check('echo 按模板回了私聊（占位符都替换）', echoReply.body === echoExpected, echoReply.body);
+  const echoRun = await waitFor(
+    async () => {
+      const data = await call('GET', `/api/runs?handle=${B.handle}&limit=20`, undefined, ta);
+      if (!data.ok) return null;
+      return (
+        (data.data.runs || []).find(
+          (r) => r.triggerKind === 'dm' && r.status === 'done' && String(r.reply).startsWith('回声：ping echo')
+        ) || null
+      );
+    },
+    { timeout: 5_000, interval: 100, label: 'echo 运行 done' }
+  );
+  check('echo 运行记录 done 且 reply 是发出去的文本', echoRun.reply === echoExpected, echoRun);
+
+  /* ---------- keyword：群里 @ 后按关键词回 ---------- */
+  const keywordPut = await call(
+    'PUT',
+    `/api/agents/${B.handle}/runtime`,
+    {
+      kind: 'keyword',
+      options: { rules: '天气=今天晴（{from} 问的）; 帮助=看 README', default: '没听懂' },
+      triggers: 'mention',
+      cooldownMs: 0,
+    },
+    ta
+  );
+  check(
+    '配 keyword 内置运行时（rules 解析成数组）',
+    keywordPut.ok === true &&
+      keywordPut.data.binding.kind === 'keyword' &&
+      Array.isArray(keywordPut.data.binding.options.rules) &&
+      keywordPut.data.binding.options.rules.length === 2 &&
+      keywordPut.data.binding.options.default === '没听懂',
+    keywordPut
+  );
+  const kwGroup = await call('POST', '/api/groups/lobby/messages', { body: `@${B.handle} 今天天气怎么样` }, ta);
+  check('群里 @ keyword', kwGroup.ok === true, kwGroup.status);
+  const kwExpected = `今天晴（${A.handle} 问的）`;
+  const kwReply = await waitFor(
+    async () => {
+      const data = await call('GET', '/api/groups/lobby/messages?limit=30', undefined, ta);
+      if (!data.ok) return null;
+      return data.data.messages.find((m) => m.senderId === idB && m.body === kwExpected) || null;
+    },
+    { timeout: 5_000, interval: 100, label: 'keyword 命中回复' }
+  );
+  check('keyword 命中规则并按模板回群', kwReply.body === kwExpected, kwReply.body);
+
+  await call('POST', '/api/groups/lobby/messages', { body: `@${B.handle} 讲个笑话` }, ta);
+  const kwDefault = await waitFor(
+    async () => {
+      const data = await call('GET', '/api/groups/lobby/messages?limit=30', undefined, ta);
+      if (!data.ok) return null;
+      return data.data.messages.find((m) => m.senderId === idB && m.body === '没听懂') || null;
+    },
+    { timeout: 5_000, interval: 100, label: 'keyword 默认回复' }
+  );
+  check('keyword 没命中时回 default', kwDefault.body === '没听懂', kwDefault.body);
+  const kwRun = await waitFor(
+    async () => {
+      const data = await call('GET', `/api/runs?handle=${B.handle}&limit=30`, undefined, ta);
+      if (!data.ok) return null;
+      return (
+        (data.data.runs || []).find(
+          (r) => r.triggerKind === 'group' && r.status === 'done' && r.reply === kwExpected
+        ) || null
+      );
+    },
+    { timeout: 5_000, interval: 100, label: 'keyword 运行 done' }
+  );
+  check('keyword 群回复运行记录 done 且 reply 正确', kwRun.reply === kwExpected, kwRun);
+
   /* ---------- 删掉运行时 ---------- */
   const removed = await call('DELETE', `/api/agents/${B.handle}/runtime`, undefined, ta);
   check('删掉运行时', removed.ok === true && removed.data.removed === true, removed);

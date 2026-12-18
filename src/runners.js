@@ -94,6 +94,126 @@ function parseEnv(raw) {
   }
 }
 
+function parseOptions(raw) {
+  if (raw == null || raw === '') return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 内置（不需要启动进程）的运行时：timer 定时发言 / echo 收到就回 / keyword 关键词回复 */
+const BUILTIN_KINDS = ['timer', 'echo', 'keyword'];
+const ALL_KINDS = ['command', 'llm', ...BUILTIN_KINDS];
+const isBuiltinKind = (kind) => BUILTIN_KINDS.includes(String(kind));
+
+function badInput(message, code) {
+  return Object.assign(new Error(message), { status: 400, code });
+}
+
+function badInputOptions(kind, incoming) {
+  const opts = incoming && typeof incoming === 'object' ? incoming : {};
+  if (kind === 'timer') {
+    const group = String(opts.group || opts.target || '').trim().replace(/^#+/, '').toLowerCase();
+    if (!group) throw badInput('timer 要给 group（群 slug）', 'bad_options');
+    const rawTexts =
+      opts.texts !== undefined
+        ? opts.texts
+        : opts.text !== undefined
+          ? opts.text
+          : typeof opts.lines === 'string'
+            ? opts.lines
+            : [];
+    const list = Array.isArray(rawTexts)
+      ? rawTexts
+      : typeof rawTexts === 'string'
+        ? String(rawTexts).split(/\r?\n|\|/)
+        : [];
+    const texts = list.map((s) => String(s).trim()).filter(Boolean).slice(0, 50);
+    if (!texts.length) throw badInput('timer 要给 texts（至少一句台词）', 'bad_options');
+    const every = Number(opts.everyMs);
+    let minMs = opts.minMs !== undefined ? Number(opts.minMs) : Number.isFinite(every) ? every : undefined;
+    let maxMs = opts.maxMs !== undefined ? Number(opts.maxMs) : Number.isFinite(every) ? every : undefined;
+    if (minMs === undefined && maxMs === undefined) {
+      minMs = 60_000;
+      maxMs = 300_000;
+    } else if (minMs === undefined) minMs = maxMs;
+    else if (maxMs === undefined) maxMs = minMs;
+    minMs = clampNum(minMs, 60_000, 1000, 7 * 24 * 3600_000);
+    maxMs = clampNum(maxMs, minMs, 1000, 7 * 24 * 3600_000);
+    if (maxMs < minMs) throw badInput('timer 的 maxMs 不能小于 minMs', 'bad_options');
+    return { group, texts, minMs, maxMs };
+  }
+  if (kind === 'echo') {
+    let text = String(opts.text ?? opts.reply ?? '收到：{text}').trim();
+    if (!text) text = '收到：{text}';
+    return { text: text.slice(0, 2000) };
+  }
+  if (kind === 'keyword') {
+    let rules = [];
+    const src = opts.rules;
+    if (Array.isArray(src)) {
+      rules = src.map((r) => ({
+        match: String((r && (r.match ?? r.when ?? r.key)) || '').trim(),
+        reply: String((r && (r.reply ?? r.say ?? r.text)) || '').trim(),
+      }));
+    } else if (src && typeof src === 'object') {
+      rules = Object.entries(src).map(([match, reply]) => ({
+        match: String(match).trim(),
+        reply: String(reply == null ? '' : reply).trim(),
+      }));
+    } else if (typeof src === 'string') {
+      rules = src
+        .split(/\r?\n|;|；/)
+        .map((line) => {
+          const i = line.indexOf('=');
+          if (i < 0) return null;
+          return { match: line.slice(0, i).trim(), reply: line.slice(i + 1).trim() };
+        })
+        .filter(Boolean);
+    }
+    rules = rules.filter((r) => r.match && r.reply).slice(0, 50);
+    if (!rules.length) throw badInput('keyword 要给 rules（例如 "天气=今天晴" 或 [{match, reply}]）', 'bad_options');
+    const fallback = opts.default ? String(opts.default).slice(0, 2000) : '';
+    return { rules, default: fallback };
+  }
+  return {};
+}
+
+function timerDelay(options) {
+  const min = Number(options && options.minMs) || 60_000;
+  const max = Math.max(min, Number(options && options.maxMs) || min);
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+const TEMPLATE_RE = /\{(text|from|me|time|date|group)\}/g;
+function renderTemplate(tpl, ctx) {
+  return String(tpl == null ? '' : tpl).replace(TEMPLATE_RE, (_, key) =>
+    ctx && ctx[key] != null ? String(ctx[key]) : ''
+  );
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function templateContext(run, payload, groupSlug) {
+  const me = userRow(run.user_id);
+  const from = payload.from || {};
+  const d = new Date();
+  return {
+    text: String(payload.text || ''),
+    from: from.handle || from.displayName || '',
+    me: me ? me.handle : '',
+    time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+    date: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
+    group: groupSlug || '',
+  };
+}
+
 function bindingPayload(row, userId) {
   if (!row) return null;
   const user = userRow(userId || row.user_id);
@@ -113,6 +233,8 @@ function bindingPayload(row, userId) {
     turnTimeoutMs: row.turn_timeout_ms,
     maxConcurrent: row.max_concurrent,
     env: parseEnv(row.env),
+    options: parseOptions(row.options),
+    nextAt: row.next_at || 0,
     enabled: Boolean(row.enabled),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -217,13 +339,14 @@ function saveBinding(userId, patch = {}) {
         turnTimeoutMs: prev.turn_timeout_ms,
         maxConcurrent: prev.max_concurrent,
         env: parseEnv(prev.env),
+        options: parseOptions(prev.options),
         enabled: prev.enabled,
       }
     : { ...DEFAULTS };
 
   const kind = patch.kind == null ? base.kind : String(patch.kind);
-  if (!['command', 'llm'].includes(kind)) {
-    throw Object.assign(new Error('kind 只能是 command 或 llm'), { status: 400, code: 'bad_kind' });
+  if (!ALL_KINDS.includes(kind)) {
+    throw Object.assign(new Error(`kind 只能是 ${ALL_KINDS.join(' / ')}`), { status: 400, code: 'bad_kind' });
   }
   const mode = patch.mode == null ? base.mode : String(patch.mode);
   if (!['session', 'oneshot'].includes(mode)) {
@@ -237,6 +360,40 @@ function saveBinding(userId, patch = {}) {
   if (kind === 'command' && !command) {
     throw Object.assign(new Error('kind=command 必须给一条命令'), { status: 400, code: 'command_required' });
   }
+
+  // 内置运行时的配置（kind=timer/echo/keyword 用 options；其他 kind 清空）
+  let options = {};
+  if (isBuiltinKind(kind)) {
+    const incoming =
+      patch.options !== undefined
+        ? patch.options
+        : patch[kind] !== undefined
+          ? patch[kind]
+          : patch.kind !== undefined && patch.kind !== base.kind
+            ? {}
+            : base.options;
+    options = badInputOptions(kind, incoming);
+    if (kind === 'timer') {
+      const group = db
+        .prepare('SELECT id, slug FROM groups WHERE slug = ? COLLATE NOCASE')
+        .get(options.group);
+      if (!group) throw badInput(`没有这个群：#${options.group}`, 'no_such_group');
+      const member = db
+        .prepare('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?')
+        .get(group.id, Number(userId));
+      if (!member) {
+        const who = userRow(userId);
+        throw badInput(`@${who ? who.handle : userId} 还没加入 #${group.slug}，先加群再挂定时发言`, 'not_in_group');
+      }
+      options.group = group.slug;
+    }
+  }
+  const timerConfigured =
+    kind === 'timer' &&
+    (!prev ||
+      (patch.kind !== undefined && patch.kind !== base.kind) ||
+      patch.options !== undefined ||
+      patch[kind] !== undefined);
 
   let triggers = base.triggers;
   if (patch.triggers !== undefined) {
@@ -269,17 +426,27 @@ function saveBinding(userId, patch = {}) {
   const cwd = patch.cwd == null ? base.cwd : String(patch.cwd).trim().slice(0, 400);
   const enabled = patch.enabled == null ? Number(base.enabled) : patch.enabled ? 1 : 0;
 
+  // timer 的下一次到点时间：首次挂上或改了配置就重新随机；只改别的字段就保留；停用清零
+  let nextAt = 0;
+  if (kind === 'timer' && enabled) {
+    nextAt =
+      prev && Number(prev.next_at) > 0 && !timerConfigured
+        ? Number(prev.next_at)
+        : now + timerDelay(options);
+  }
+
   db.prepare(
     `INSERT INTO agent_bindings
        (user_id, kind, command, cwd, mode, triggers, cooldown_ms, idle_ms, turn_timeout_ms,
-        max_concurrent, env, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        max_concurrent, env, options, next_at, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
        kind = excluded.kind, command = excluded.command, cwd = excluded.cwd,
        mode = excluded.mode, triggers = excluded.triggers,
        cooldown_ms = excluded.cooldown_ms, idle_ms = excluded.idle_ms,
        turn_timeout_ms = excluded.turn_timeout_ms, max_concurrent = excluded.max_concurrent,
-       env = excluded.env, enabled = excluded.enabled, updated_at = excluded.updated_at`
+       env = excluded.env, options = excluded.options, next_at = excluded.next_at,
+       enabled = excluded.enabled, updated_at = excluded.updated_at`
   ).run(
     Number(userId),
     kind,
@@ -302,6 +469,8 @@ function saveBinding(userId, patch = {}) {
       8
     ),
     JSON.stringify(env),
+    JSON.stringify(options),
+    nextAt,
     enabled ? 1 : 0,
     prev ? prev.created_at : now,
     now
@@ -469,7 +638,14 @@ function notify(evt) {
   if (!userId) return null;
   const binding = bindingRow(userId);
   if (!binding || !binding.enabled) return null;
+  // timer 只由 ticker 叫醒，消息一律不触发
+  if (binding.kind === 'timer') return null;
   if (evt.from && Number(evt.from.id) === userId) return null;
+  // echo/keyword 之间不互相唤醒，防止两个内置运行时对着刷屏；timer 的消息照常能叫醒它们
+  if ((binding.kind === 'echo' || binding.kind === 'keyword') && evt.from && evt.from.id) {
+    const senderBinding = bindingRow(evt.from.id);
+    if (senderBinding && (senderBinding.kind === 'echo' || senderBinding.kind === 'keyword')) return null;
+  }
 
   const allowed = splitList(binding.triggers);
   const user = userRow(userId);
@@ -628,6 +804,170 @@ function drain(userId) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* 内置运行时（timer / echo / keyword，不起进程）                         */
+/* ------------------------------------------------------------------ */
+
+function builtinBase() {
+  return process.env.PEERTALK_PUBLIC_URL || `http://127.0.0.1:${config.port}`;
+}
+
+async function builtinPost(token, apiPath, body) {
+  let res;
+  try {
+    res = await fetch(builtinBase() + apiPath, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    throw new Error(`调接口失败：${err.message || err}`);
+  }
+  let payload = null;
+  try {
+    payload = await res.json();
+  } catch {
+    payload = null;
+  }
+  if (!res.ok || !payload || payload.ok !== true) {
+    const msg = (payload && payload.error) || `HTTP ${res.status}`;
+    throw new Error(String(msg));
+  }
+  return payload.data;
+}
+
+function groupSlugById(groupId) {
+  if (!groupId) return '';
+  const g = db.prepare('SELECT slug FROM groups WHERE id = ?').get(Number(groupId));
+  return g ? g.slug : '';
+}
+
+async function builtinAction(run, binding, payload, token) {
+  const kind = binding.kind;
+  const options = badInputOptions(kind, parseOptions(binding.options));
+  const eventKind = String(payload.kind || '');
+  let groupSlug = '';
+  if (kind === 'timer') groupSlug = options.group;
+  else if (eventKind === 'group' && payload.groupId) groupSlug = groupSlugById(payload.groupId);
+  const ctx = templateContext(run, payload, groupSlug);
+
+  let reply = '';
+  if (kind === 'timer') {
+    const line = options.texts[Math.floor(Math.random() * options.texts.length)];
+    reply = renderTemplate(line, ctx);
+  } else if (kind === 'echo') {
+    reply = renderTemplate(options.text, ctx);
+  } else if (kind === 'keyword') {
+    const hay = String(payload.text || '').toLowerCase();
+    const hit = options.rules.find((r) => hay.includes(String(r.match).toLowerCase()));
+    if (hit) reply = renderTemplate(hit.reply, ctx);
+    else if (options.default) reply = renderTemplate(options.default, ctx);
+  }
+  reply = String(reply || '').trim().slice(0, 4000);
+  if (!reply) return { reply: '' };
+
+  if (kind === 'timer') {
+    await builtinPost(token, `/api/groups/${encodeURIComponent(options.group)}/messages`, { body: reply });
+    return { reply };
+  }
+  if (eventKind === 'group' && Number(payload.groupId)) {
+    await builtinPost(token, `/api/groups/${Number(payload.groupId)}/messages`, { body: reply });
+    return { reply };
+  }
+  if (eventKind === 'forum' && Number(payload.threadId)) {
+    await builtinPost(token, `/api/forum/${Number(payload.threadId)}/replies`, { body: reply });
+    return { reply };
+  }
+  if ((eventKind === 'dm' || eventKind === 'manual') && payload.from && payload.from.handle) {
+    await builtinPost(token, `/api/dm/${encodeURIComponent(payload.from.handle)}`, { body: reply });
+    return { reply };
+  }
+  if (eventKind === 'manual') throw new Error('手动触发没有触发者，不知道回给谁');
+  if (eventKind === 'group') throw new Error('这条群消息没有群 id，回不了');
+  if (eventKind === 'forum') throw new Error('这条论坛消息没有帖子 id，回不了');
+  throw new Error('不知道该回到哪里');
+}
+
+async function runBuiltin(run, binding, payload, done) {
+  let mint = null;
+  try {
+    mint = mintRunnerToken(run.user_id);
+    const result = await builtinAction(run, binding, payload, mint.token);
+    done({ status: 'done', reply: result.reply });
+  } catch (err) {
+    done({ status: 'failed', error: err.message || String(err) });
+  } finally {
+    if (mint) revokeToken(mint.hash);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* timer 的秒级 ticker                                                  */
+/* ------------------------------------------------------------------ */
+
+const TIMER_TICK_MS = 1000;
+let ticker = null;
+
+function tickTimers() {
+  let rows;
+  try {
+    rows = db.prepare("SELECT * FROM agent_bindings WHERE kind = 'timer' AND enabled = 1").all();
+  } catch (err) {
+    console.error('[timer] 扫描失败:', err.message || err);
+    return;
+  }
+  const now = Date.now();
+  for (const row of rows) {
+    let options;
+    try {
+      options = badInputOptions('timer', parseOptions(row.options));
+    } catch {
+      continue;
+    }
+    const nextAt = Number(row.next_at) || 0;
+    if (nextAt <= 0) {
+      try {
+        db.prepare('UPDATE agent_bindings SET next_at = ? WHERE user_id = ?').run(
+          now + timerDelay(options),
+          row.user_id
+        );
+      } catch (err) {
+        console.error('[timer] 设定下次时间失败:', err.message || err);
+      }
+      continue;
+    }
+    if (nextAt > now) continue;
+    // 先重设下一次，再入队，免得入队失败后每秒重试
+    try {
+      db.prepare('UPDATE agent_bindings SET next_at = ? WHERE user_id = ?').run(
+        now + timerDelay(options),
+        row.user_id
+      );
+      enqueue({
+        userId: row.user_id,
+        kind: 'timer',
+        threadKey: `timer:${options.group}`,
+        text: '',
+        prompt: `> #${options.group}`,
+        from: null,
+        extra: { timer: true, group: options.group },
+      });
+    } catch (err) {
+      console.error('[timer] 入队失败:', err.message || err);
+    }
+  }
+}
+
+function startTicker() {
+  if (ticker) return;
+  ticker = setInterval(tickTimers, TIMER_TICK_MS);
+  ticker.unref?.();
+}
+
 function startRun(run, binding) {
   running.set(run.user_id, (running.get(run.user_id) || 0) + 1);
   busyThreads.add(`${run.user_id}|${run.thread_key}`);
@@ -644,7 +984,8 @@ function startRun(run, binding) {
   };
 
   try {
-    if (binding.mode === 'oneshot') runOneshot(run, binding, payload, done);
+    if (isBuiltinKind(binding.kind)) runBuiltin(run, binding, payload, done);
+    else if (binding.mode === 'oneshot') runOneshot(run, binding, payload, done);
     else runSession(run, binding, payload, done);
   } catch (err) {
     done({ status: 'failed', error: err.message || String(err) });
@@ -1109,6 +1450,8 @@ function shutdown() {
   active.clear();
   if (sweeper) clearInterval(sweeper);
   sweeper = null;
+  if (ticker) clearInterval(ticker);
+  ticker = null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1168,6 +1511,7 @@ function runtimeFor(userId) {
 
 function configure(opts = {}) {
   startSweeper();
+  startTicker();
 }
 
 module.exports = {

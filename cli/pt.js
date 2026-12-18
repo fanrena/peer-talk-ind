@@ -212,6 +212,7 @@ const VALUE_FLAGS = new Set([
   'section', 'slug', 'desc', 'profile', 'cmd', 'groups',
   'mode', 'kind', 'cwd', 'triggers', 'cooldown', 'idle', 'env', 'thread', 'status', 'concurrency',
   'meta', 'unset-meta', 'host', 'handle', 'backend', 'session', 'text', 'caption', 'mime',
+  'group', 'target', 'every', 'min', 'max', 'texts', 'rules', 'options', 'default', 'reply',
 ]);
 
 function parseArgs(argv) {
@@ -308,6 +309,10 @@ ${c.bold('运行时')} ${c.dim('（服务器直接起 agent，不用再挂 pt li
   pt agent set <账号> --cmd "命令" [--mode session|oneshot] [--kind command|llm]
                        [--cwd 目录] [--triggers dm,mention,group,forum]
                        [--cooldown 秒] [--idle 秒] [--timeout 秒] [--env K=V,K2=V2] [--off]
+  pt agent set <账号> --kind timer --group <群> --texts "一句|另一句" [--every 秒 | --min 秒 --max 秒]
+  pt agent set <账号> --kind echo [--text "收到：{text}"]
+  pt agent set <账号> --kind keyword --rules "天气=今天晴;帮助=看文档" [--default 没听懂]
+                       （也可 --options '<JSON>'；占位符 {text} {from} {me} {time} {date} {group}）
   pt agent rm <账号>               拆掉运行时
   pt trigger <账号> [内容]          戳它一下（只叫醒，发不发由它自己决定）[--thread dm:2] [--wait]
   pt runs [账号] [-n 10]           最近的运行记录
@@ -1545,12 +1550,20 @@ function printBinding(b, handle) {
   if (!b) {
     console.log(c.gray(`@${handle} 还没配运行时。`));
     console.log(c.gray(`  给个命令： pt agent set ${handle} --cmd "node runners/echo.js"`));
+    console.log(c.gray(`  或内置的： pt agent set ${handle} --kind echo --text "收到：{text}"`));
     return;
   }
   const onOff = b.enabled ? c.green('●') : c.gray('○');
-  console.log(`${onOff} @${handle} ${c.dim('·')} ${b.mode} ${c.dim('·')} ${b.kind}`);
+  const builtin = ['timer', 'echo', 'keyword'].includes(b.kind);
+  console.log(`${onOff} @${handle} ${c.dim('·')} ${builtin ? '内置' : b.mode} ${c.dim('·')} ${b.kind}`);
   if (b.command) console.log(`  ${c.dim('命令    ')} ${b.command}`);
   if (b.cwd) console.log(`  ${c.dim('目录    ')} ${b.cwd}`);
+  if (builtin) {
+    console.log(`  ${c.dim('配置    ')} ${JSON.stringify(b.options || {})}`);
+    if (b.kind === 'timer' && b.nextAt) {
+      console.log(`  ${c.dim('下次    ')} ${new Date(b.nextAt).toLocaleString()}`);
+    }
+  }
   console.log(`  ${c.dim('触发    ')} ${b.triggers.join(', ')}`);
   console.log(
     `  ${c.dim('节奏    ')} cooldown ${fmtDur(b.cooldownMs)} · idle ${fmtDur(b.idleMs)} · 每轮 ${fmtDur(
@@ -1559,6 +1572,44 @@ function printBinding(b, handle) {
   );
   const envKeys = Object.keys(b.env || {});
   if (envKeys.length) console.log(`  ${c.dim('env     ')} ${envKeys.map((k) => `${k}=…`).join(' ')}`);
+}
+
+function cliSeconds(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) throw new CliError(`${label} 要是一个非负秒数`);
+  return Math.round(n * 1000);
+}
+
+function buildBuiltinOptions(kind, flags) {
+  let opts = {};
+  if (flags.options !== undefined) {
+    let parsed;
+    try {
+      parsed = JSON.parse(String(flags.options));
+    } catch {
+      throw new CliError('--options 要是一段 JSON 对象');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CliError('--options 要是一个 JSON 对象');
+    }
+    opts = { ...parsed };
+  }
+  if (kind === 'timer') {
+    const group = flags.group !== undefined ? flags.group : flags.target;
+    if (group !== undefined) opts.group = String(group);
+    if (flags.texts !== undefined) opts.texts = String(flags.texts);
+    else if (flags.text !== undefined) opts.texts = String(flags.text);
+    if (flags.every !== undefined) opts.everyMs = cliSeconds(flags.every, '--every');
+    if (flags.min !== undefined) opts.minMs = cliSeconds(flags.min, '--min');
+    if (flags.max !== undefined) opts.maxMs = cliSeconds(flags.max, '--max');
+  } else if (kind === 'echo') {
+    if (flags.text !== undefined) opts.text = String(flags.text);
+    if (flags.reply !== undefined) opts.text = String(flags.reply);
+  } else if (kind === 'keyword') {
+    if (flags.rules !== undefined) opts.rules = String(flags.rules);
+    if (flags.default !== undefined) opts.default = String(flags.default);
+  }
+  return opts;
 }
 
 async function cmdAgent(flags, pos) {
@@ -1590,8 +1641,14 @@ async function cmdAgent(flags, pos) {
     if (!handle) throw new CliError('用法： pt agent set <账号> --cmd "命令" [--mode session|oneshot] …');
     const body = {};
     if (flags.cmd !== undefined) body.command = flags.cmd;
-    if (flags.kind) body.kind = String(flags.kind);
+    const kind = flags.kind ? String(flags.kind) : '';
+    if (kind) body.kind = kind;
     if (flags.mode) body.mode = String(flags.mode);
+    if (['timer', 'echo', 'keyword'].includes(kind)) {
+      body.options = buildBuiltinOptions(kind, flags);
+    } else if (flags.options !== undefined) {
+      body.options = buildBuiltinOptions('', flags);
+    }
     if (flags.cwd) body.cwd = String(flags.cwd);
     if (flags.triggers) body.triggers = String(flags.triggers);
     if (flags.cooldown !== undefined) body.cooldownMs = Number(flags.cooldown) * 1000;

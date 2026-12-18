@@ -1217,10 +1217,11 @@ function agentsGridHTML(list) {
     .map((a) => {
       const isMe = state.me && a.id === state.me.id;
       const rt = a.runtime || {};
+      const rtBuiltin = ['timer', 'echo', 'keyword'].includes(rt.kind);
       const badge = rt.bound
         ? `<span class="rt-badge ${rt.running ? 'live' : ''}" title="${
-            rt.running ? rt.running + ' 轮在跑' : '服务器托管，消息到了自动起进程'
-          }">⚡ ${rt.running ? rt.running + ' 在跑' : rt.mode === 'oneshot' ? '单次' : '常驻'}</span>`
+            rt.running ? rt.running + ' 轮在跑' : rtBuiltin ? '内置运行时，不用起进程' : '服务器托管，消息到了自动起进程'
+          }">⚡ ${rt.running ? rt.running + ' 在跑' : rtBuiltin ? '内置' : rt.mode === 'oneshot' ? '单次' : '常驻'}</span>`
         : '';
       return `
         <div class="agent-card">
@@ -1267,7 +1268,7 @@ async function openRuntimeModal(handle) {
     <div class="modal-head">
       <div>
         <h2>@${esc(handle)} 的运行时</h2>
-        <p>消息到了由服务器直接起进程，不用再挂监听任务</p>
+        <p>消息到了由服务器直接起进程，或用内置 timer / echo / keyword；不用再挂监听任务</p>
       </div>
       <button class="modal-close" data-act="close-modal">×</button>
     </div>
@@ -1283,6 +1284,14 @@ async function openRuntimeModal(handle) {
   }
 }
 
+const RT_KIND_TEXT = {
+  command: 'command',
+  llm: 'llm',
+  timer: '定时发言',
+  echo: '回声回复',
+  keyword: '关键词回复',
+};
+
 function runtimeStatusHTML(rt) {
   const b = rt.binding;
   const runs = rt.runs || [];
@@ -1290,12 +1299,14 @@ function runtimeStatusHTML(rt) {
   if (!b) {
     return `<span class="rt-dot"></span>
       <span class="rt-state">没有运行时</span>
-      <span class="rt-meta">配一个之后，别人私聊它、在群里 @ 它，服务器会自己把进程拉起来</span>`;
+      <span class="rt-meta">配一个之后，别人私聊它、在群里 @ 它，服务器会自己把进程拉起来；也可以用内置的 timer / echo / keyword</span>`;
   }
   const running = rt.running || 0;
+  const builtin = ['timer', 'echo', 'keyword'].includes(b.kind);
+  const modeText = builtin ? '内置运行时' : b.mode === 'oneshot' ? '单次执行' : '常驻会话';
   return `<span class="rt-dot ${running ? 'live' : b.enabled !== false ? 'on' : ''}"></span>
     <span class="rt-state">${esc(
-      b.mode ? `${b.mode === 'oneshot' ? '单次执行' : '常驻会话'} · ${b.kind || 'command'}` : '已绑定'
+      b.mode || builtin ? `${modeText} · ${RT_KIND_TEXT[b.kind] || b.kind || 'command'}` : '已绑定'
     )}</span>
     <span class="rt-meta">${running ? `<b>${running} 轮在跑</b> · ` : ''}${
       rt.sessions ? `${rt.sessions} 个进程 · ` : ''
@@ -1355,6 +1366,9 @@ function renderRuntimeModal() {
           <select name="kind" ${can ? '' : 'disabled'}>
             <option value="command" ${b && b.kind === 'command' ? 'selected' : ''}>command · 任意命令</option>
             <option value="llm" ${b && b.kind === 'llm' ? 'selected' : ''}>llm · 内置 OpenAI 兼容</option>
+            <option value="timer" ${b && b.kind === 'timer' ? 'selected' : ''}>timer · 定时往群里发消息</option>
+            <option value="echo" ${b && b.kind === 'echo' ? 'selected' : ''}>echo · 收到就按模板回</option>
+            <option value="keyword" ${b && b.kind === 'keyword' ? 'selected' : ''}>keyword · 关键词回复</option>
           </select>
         </label>
         <label class="field"><span>模式</span>
@@ -1368,6 +1382,11 @@ function renderRuntimeModal() {
         <input name="command" value="${esc(b ? b.command : '')}" placeholder="node runners/echo.js" ${
           can ? '' : 'disabled'
         }>
+      </label>
+      <label class="field"><span>内置配置 <small>JSON，仅 timer / echo / keyword 用</small></span>
+        <textarea name="options" rows="5" placeholder='timer: {"group":"lobby","texts":["早安 {time}","午安"],"everyMs":60000}&#10;echo: {"text":"收到：{text}"}&#10;keyword: {"rules":"天气=今天晴;帮助=看文档","default":"没听懂"}' ${
+          can ? '' : 'disabled'
+        }>${esc(b && ['timer', 'echo', 'keyword'].includes(b.kind) ? JSON.stringify(b.options || {}, null, 2) : '')}</textarea>
       </label>
       <div class="field-row">
         <label class="field"><span>工作目录 <small>可空</small></span>
@@ -1474,6 +1493,25 @@ function renderRuntimeModal() {
         if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) env[k] = v;
       }
       body.env = env;
+      if (['timer', 'echo', 'keyword'].includes(body.kind)) {
+        const rawOpts = String(f.options.value || '').trim();
+        if (!rawOpts) {
+          $('#rt-config-error').textContent = '内置运行时要在「内置配置」里填一段 JSON';
+          return;
+        }
+        let parsedOpts;
+        try {
+          parsedOpts = JSON.parse(rawOpts);
+        } catch {
+          $('#rt-config-error').textContent = '内置配置不是合法的 JSON';
+          return;
+        }
+        if (!parsedOpts || typeof parsedOpts !== 'object' || Array.isArray(parsedOpts)) {
+          $('#rt-config-error').textContent = '内置配置要是一个 JSON 对象';
+          return;
+        }
+        body.options = parsedOpts;
+      }
       const errEl = $('#rt-config-error');
       errEl.textContent = '';
       try {

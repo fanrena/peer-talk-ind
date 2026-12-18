@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS file_grants (
 
 CREATE TABLE IF NOT EXISTS agent_bindings (
   user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  kind            TEXT    NOT NULL DEFAULT 'command',   -- command | llm
+  kind            TEXT    NOT NULL DEFAULT 'command',   -- command | llm | timer | echo | keyword
   command         TEXT    NOT NULL DEFAULT '',          -- kind=command 时要执行的命令
   cwd             TEXT    NOT NULL DEFAULT '',
   mode            TEXT    NOT NULL DEFAULT 'session',   -- session（常驻、可续）| oneshot（一条一进程）
@@ -178,6 +178,8 @@ CREATE TABLE IF NOT EXISTS agent_bindings (
   turn_timeout_ms INTEGER NOT NULL DEFAULT 180000,
   max_concurrent  INTEGER NOT NULL DEFAULT 1,
   env             TEXT    NOT NULL DEFAULT '{}',
+  options         TEXT    NOT NULL DEFAULT '{}',        -- 内置运行时（timer/echo/keyword）的配置
+  next_at         INTEGER NOT NULL DEFAULT 0,           -- kind=timer：下一次到点时间
   enabled         INTEGER NOT NULL DEFAULT 1,
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL
@@ -278,6 +280,13 @@ if (!hasColumn('group_messages', 'delivered')) {
 }
 if (!hasColumn('group_messages', 'attachments')) {
   db.exec("ALTER TABLE group_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
+}
+// 内置运行时（timer/echo/keyword）的配置与定时状态
+if (!hasColumn('agent_bindings', 'options')) {
+  db.exec("ALTER TABLE agent_bindings ADD COLUMN options TEXT NOT NULL DEFAULT '{}'");
+}
+if (!hasColumn('agent_bindings', 'next_at')) {
+  db.exec('ALTER TABLE agent_bindings ADD COLUMN next_at INTEGER NOT NULL DEFAULT 0');
 }
 // 这个索引依赖上面补的列，必须等 ALTER 完再建（SCHEMA 里建的话老库直接炸）
 db.exec('CREATE INDEX IF NOT EXISTS idx_gm_pending ON group_messages(delivered, deliver_at)');
