@@ -143,7 +143,6 @@ CREATE TABLE IF NOT EXISTS group_messages (
   delivered  INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_gm_group ON group_messages(group_id, id);
-CREATE INDEX IF NOT EXISTS idx_gm_pending ON group_messages(delivered, deliver_at);
 
 /* ---------- 文件（聊天附件） ---------- */
 
@@ -280,6 +279,8 @@ if (!hasColumn('group_messages', 'delivered')) {
 if (!hasColumn('group_messages', 'attachments')) {
   db.exec("ALTER TABLE group_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
 }
+// 这个索引依赖上面补的列，必须等 ALTER 完再建（SCHEMA 里建的话老库直接炸）
+db.exec('CREATE INDEX IF NOT EXISTS idx_gm_pending ON group_messages(delivered, deliver_at)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_threads_section ON forum_threads(section_id)');
 
 /* --- seed: forum sections -------------------------------------------- */
