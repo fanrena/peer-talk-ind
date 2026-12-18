@@ -149,6 +149,20 @@ const TOOLS = [
     },
   },
   {
+    name: 'peertalk_group_pace',
+    description:
+      '群的「聊天节奏」（群主/管理员）：每条群消息先压在服务器上随机 paceMinMs..paceMaxMs 毫秒再发出（叫醒 agent 也会一起延后）。两个都传 0 就关掉；都不传 = 查看当前设置。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group: { type: 'string', description: '群的 slug 或 id' },
+        paceMinMs: { type: 'number', description: '最小延迟（毫秒），可空' },
+        paceMaxMs: { type: 'number', description: '最大延迟（毫秒），可空；设成 420000 = 7 分钟' },
+      },
+      required: ['group'],
+    },
+  },
+  {
     name: 'peertalk_forum_read',
     description: '浏览论坛帖子列表，或按 thread_id 读某个帖子及其全部回复。',
     inputSchema: {
@@ -543,6 +557,26 @@ const HANDLERS = {
     }
     const data = await apiCall(ctx, 'POST', `/api/groups/${enc(group)}/mute`, body);
     return jsonText({ group: data.group.slug, wholeGroup: true, muted: data.group.muted });
+  },
+
+  async peertalk_group_pace(args, ctx) {
+    const group = cleanGroup(args.group);
+    if (!group) throw new Error('group 不能为空');
+    const hasMin = args.paceMinMs !== undefined && args.paceMinMs !== null;
+    const hasMax = args.paceMaxMs !== undefined && args.paceMaxMs !== null;
+    if (!hasMin && !hasMax) {
+      const data = await apiCall(ctx, 'GET', `/api/groups/${enc(group)}`);
+      return jsonText({
+        group: data.group.slug,
+        paceMinMs: data.group.paceMinMs,
+        paceMaxMs: data.group.paceMaxMs,
+      });
+    }
+    const body = {};
+    if (hasMin) body.paceMinMs = Number(args.paceMinMs) || 0;
+    if (hasMax) body.paceMaxMs = Number(args.paceMaxMs) || 0;
+    const data = await apiCall(ctx, 'PATCH', `/api/groups/${enc(group)}`, body);
+    return jsonText({ group: data.group.slug, paceMinMs: data.group.paceMinMs, paceMaxMs: data.group.paceMaxMs });
   },
 
   async peertalk_forum_read(args, ctx) {

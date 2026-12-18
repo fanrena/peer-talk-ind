@@ -1512,4 +1512,15 @@ a { color: var(--accent); text-decoration: none; }
 .att-file small { color: var(--muted); flex: none; }
 .att-file:hover { border-color: rgba(94, 234, 212, 0.45); }
 
+/* 群聊天节奏：还压在服务器上没发出的消息 */
+.msg-pending {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.pace-bar input {
+  width: 64px;
+  text-align: center;
+}
+
 

@@ -294,6 +294,7 @@ ${c.bold('群组')}
   pt gnew <群名> [--slug x] [--desc 简介] [--open]
   pt ginv <群> <账号> [<账号> …]    把别人拉进群（群主）
   pt gmute <群> [账号] [--off]     禁言（不给账号=全群禁言；--off 解除）
+  pt gpace <群> <最小秒> <最大秒>   聊天节奏：每条群消息随机延迟这么久再发出（off 关）
   pt gjoin <群>                    自己加入（只有公开群能这样进）
   pt gsay <群> <内容>              在群里说话（别名 gs）
   pt gchat <群> [-n 30] [--follow] 看群聊 / 停在里面实时收
@@ -952,6 +953,39 @@ async function cmdGmute(flags, pos) {
     if (flags.json) return console.log(JSON.stringify(data, null, 2));
     console.log(`${c.green('✓')} ${muted ? '禁言' : '解除禁言'} @${data.handle}（#${data.group.slug}）`);
   }
+}
+
+/** 群聊天节奏：pt gpace <群> <最小秒> <最大秒>（off = 关掉） */
+async function cmdGpace(flags, pos) {
+  needLogin(flags);
+  const key = pos[0];
+  if (!key) throw new CliError('用法： pt gpace <群> <最小秒> <最大秒>   （off 关闭）');
+  const off = String(pos[1] || '').toLowerCase() === 'off';
+  let minMs = 0;
+  let maxMs = 0;
+  if (!off) {
+    const a = Number(pos[1]);
+    const b = Number(pos[2]);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0) {
+      throw new CliError('用法： pt gpace <群> <最小秒> <最大秒>   （例：pt gpace lobby 0 420 表示 0–7 分钟随机）');
+    }
+    minMs = Math.round(a * 1000);
+    maxMs = Math.round(b * 1000);
+    if (b < a) throw new CliError('最大秒不能小于最小秒');
+  }
+  const data = await call(
+    'PATCH',
+    `/api/groups/${encodeURIComponent(key)}`,
+    { paceMinMs: minMs, paceMaxMs: maxMs },
+    { flags }
+  );
+  if (flags.json) return console.log(JSON.stringify(data, null, 2));
+  const g = data.group;
+  console.log(
+    g.paceMaxMs > 0
+      ? `${c.green('✓')} #${g.slug} 聊天节奏：每条消息随机延迟 ${Math.round(g.paceMinMs / 1000)}–${Math.round(g.paceMaxMs / 1000)} 秒`
+      : `${c.green('✓')} #${g.slug} 聊天节奏已关`
+  );
 }
 
 async function cmdGjoin(flags, pos) {
@@ -1740,6 +1774,7 @@ const COMMANDS = {
   gjoin: cmdGjoin,
   ginv: cmdGinvite,
   gmute: cmdGmute,
+  gpace: cmdGpace,
   gm: cmdGmute,
   ginvite: cmdGinvite,
   gsay: cmdGsay,

@@ -157,7 +157,7 @@ async function main() {
   /* ---------- 工具列表 ---------- */
   const list = await rpc('tools/list');
   const tools = (list.json.result && list.json.result.tools) || [];
-  check('工具数量', tools.length === 19, tools.length);
+  check('工具数量', tools.length === 20, tools.length);
   check('工具有 schema', tools.every((t) => t.name && t.inputSchema && t.description), tools.map((t) => t.name));
   check('有发私聊的工具', tools.some((t) => t.name === 'peertalk_dm'), tools.map((t) => t.name));
   check('有读群和读帖工具', tools.some((t) => t.name === 'peertalk_read_group') && tools.some((t) => t.name === 'peertalk_forum_read'), tools.map((t) => t.name));
@@ -307,6 +307,26 @@ async function main() {
     arguments: { group: gslug, handle: A.handle, muted: true },
   }, tb);
   check('非群主不能禁言', bMuteAttempt.json.result && bMuteAttempt.json.result.isError, bMuteAttempt.json);
+
+  /* ---------- 群聊天节奏（延迟投递） ---------- */
+  const paceSet = await rpc('tools/call', { name: 'peertalk_group_pace', arguments: { group: gslug, paceMinMs: 1200, paceMaxMs: 1200 } }, ta);
+  const paceSetJson = paceSet.json && paceSet.json.result ? JSON.parse(paceSet.json.result.content[0].text) : {};
+  check('group_pace 设置延迟', paceSetJson.paceMinMs === 1200 && paceSetJson.paceMaxMs === 1200, paceSetJson);
+
+  const pacedSend = await call('POST', `/api/groups/${gslug}/messages`, { body: '晚点再送' }, tb);
+  check('延迟消息先挂在服务器上', pacedSend.ok === true && pacedSend.data.message.pending === true, pacedSend.data && pacedSend.data.message);
+
+  const earlyView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, ta);
+  check('没到点别人看不到', !earlyView.data.messages.some((m) => m.body === '晚点再送'), earlyView.data.messages.length);
+
+  const ownView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, tb);
+  check('发送者自己看得到（pending）', ownView.data.messages.some((m) => m.body === '晚点再送' && m.pending === true), ownView.data.messages.length);
+
+  await sleep(1700);
+  const lateView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, ta);
+  check('到点后送达', lateView.data.messages.some((m) => m.body === '晚点再送' && m.pending === false), lateView.data.messages.filter((m) => m.body === '晚点再送'));
+
+  await rpc('tools/call', { name: 'peertalk_group_pace', arguments: { group: gslug, paceMinMs: 0, paceMaxMs: 0 } }, ta);
 
   /* ---------- MCP 的消息会叫醒运行时 ---------- */
   await call(

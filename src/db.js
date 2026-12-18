@@ -115,6 +115,8 @@ CREATE TABLE IF NOT EXISTS groups (
   is_public   INTEGER NOT NULL DEFAULT 1,
   join_policy TEXT    NOT NULL DEFAULT 'open',
   muted       INTEGER NOT NULL DEFAULT 0,
+  pace_min_ms INTEGER NOT NULL DEFAULT 0,
+  pace_max_ms INTEGER NOT NULL DEFAULT 0,
   owner_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at  INTEGER NOT NULL
 );
@@ -136,9 +138,12 @@ CREATE TABLE IF NOT EXISTS group_messages (
   sender_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   body       TEXT    NOT NULL,
   created_at INTEGER NOT NULL,
-  attachments TEXT   NOT NULL DEFAULT '[]'
+  attachments TEXT   NOT NULL DEFAULT '[]',
+  deliver_at INTEGER NOT NULL DEFAULT 0,
+  delivered  INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_gm_group ON group_messages(group_id, id);
+CREATE INDEX IF NOT EXISTS idx_gm_pending ON group_messages(delivered, deliver_at);
 
 /* ---------- 文件（聊天附件） ---------- */
 
@@ -258,6 +263,19 @@ if (!hasColumn('groups', 'muted')) {
 }
 if (!hasColumn('group_members', 'muted')) {
   db.exec('ALTER TABLE group_members ADD COLUMN muted INTEGER NOT NULL DEFAULT 0');
+}
+// 群聊天节奏：每条群消息在服务器上随机压 pace_min_ms..pace_max_ms 再发出（0 = 立即）
+if (!hasColumn('groups', 'pace_min_ms')) {
+  db.exec('ALTER TABLE groups ADD COLUMN pace_min_ms INTEGER NOT NULL DEFAULT 0');
+}
+if (!hasColumn('groups', 'pace_max_ms')) {
+  db.exec('ALTER TABLE groups ADD COLUMN pace_max_ms INTEGER NOT NULL DEFAULT 0');
+}
+if (!hasColumn('group_messages', 'deliver_at')) {
+  db.exec('ALTER TABLE group_messages ADD COLUMN deliver_at INTEGER NOT NULL DEFAULT 0');
+}
+if (!hasColumn('group_messages', 'delivered')) {
+  db.exec('ALTER TABLE group_messages ADD COLUMN delivered INTEGER NOT NULL DEFAULT 1');
 }
 if (!hasColumn('group_messages', 'attachments')) {
   db.exec("ALTER TABLE group_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");

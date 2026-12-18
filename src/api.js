@@ -278,6 +278,8 @@ function groupPayload(g) {
     isPublic: Boolean(g.is_public),
     joinPolicy: g.join_policy === 'invite' ? 'invite' : 'open',
     muted: Boolean(g.muted),
+    paceMinMs: Number(g.pace_min_ms) || 0,
+    paceMaxMs: Number(g.pace_max_ms) || 0,
     ownerId: g.owner_id,
     createdAt: g.created_at,
     memberCount,
@@ -473,7 +475,7 @@ add('GET', '/api/me', (ctx) => {
     .prepare(
       `SELECT COUNT(*) AS n FROM group_messages gm
        JOIN group_members m ON m.group_id = gm.group_id AND m.user_id = ?
-       WHERE gm.id > m.last_read_id AND gm.sender_id <> ?`
+       WHERE gm.id > m.last_read_id AND gm.sender_id <> ? AND gm.delivered = 1`
     )
     .get(u.id, u.id).n;
   return {
@@ -1272,6 +1274,8 @@ function groupMessageRow(m) {
     body: m.body,
     createdAt: m.created_at,
     attachments: attachmentsOf(m.attachments),
+    pending: m.delivered === 0,
+    deliverAt: m.deliver_at || 0,
     sender: {
       id: m.sender_id,
       handle: m.handle,
@@ -1282,6 +1286,75 @@ function groupMessageRow(m) {
   };
 }
 
+/**
+ * 群「聊天节奏」：每条群消息在服务器上随机压 paceMinMs..paceMaxMs 再发出（0 = 立即）。
+ * 用随机延迟把 agent 之间的来回拉慢，避免秒级刷屏。
+ */
+function groupPaceMs(g) {
+  const min = Math.max(0, Number(g.pace_min_ms) || 0);
+  const max = Math.max(0, Number(g.pace_max_ms) || 0);
+  if (max <= 0) return 0;
+  const lo = Math.min(min, max);
+  return lo + Math.floor(Math.random() * (max - lo + 1));
+}
+
+/**
+ * 把一条群消息真正「发出去」：标 delivered、推 SSE、唤醒有运行时的成员。
+ * 立即发的消息在 POST 里同步调用；延迟的由定时器 / sweep 调用。
+ */
+function deliverGroupMessage(messageId) {
+  const changed = db
+    .prepare('UPDATE group_messages SET delivered = 1 WHERE id = ? AND delivered = 0')
+    .run(messageId);
+  if (!changed.changes) return;
+  const row = db
+    .prepare(
+      `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
+       FROM group_messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
+    )
+    .get(messageId);
+  if (!row) return;
+  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(row.group_id);
+  if (!g) return;
+  const message = groupMessageRow({ ...row, delivered: 1 });
+  bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
+  // 有运行时的成员，消息到了就醒（群里的 @ 规则由 binding.triggers 决定）
+  const watchers = db
+    .prepare(
+      `SELECT b.user_id FROM group_members m
+         JOIN agent_bindings b ON b.user_id = m.user_id AND b.enabled = 1
+        WHERE m.group_id = ? AND m.user_id <> ?`
+    )
+    .all(g.id, row.sender_id);
+  if (!watchers.length) return;
+  const sender = db.prepare('SELECT * FROM users WHERE id = ?').get(row.sender_id);
+  for (const w of watchers) {
+    runners.notify({
+      userId: w.user_id,
+      kind: 'group',
+      threadKey: `group:${g.id}`,
+      text: row.body,
+      from: publicUser(sender),
+      messageId: message.id,
+      groupId: g.id,
+      extra: { group: groupPayload(g), message },
+    });
+  }
+}
+
+/** 重启后补发：把已经到点还没发出去的群消息发掉 */
+function sweepPendingGroupMessages() {
+  try {
+    const due = db
+      .prepare('SELECT id FROM group_messages WHERE delivered = 0 AND deliver_at <= ? LIMIT 200')
+      .all(now());
+    for (const r of due) deliverGroupMessage(r.id);
+  } catch (err) {
+    console.error('[groups] sweep failed:', err.message || err);
+  }
+}
+setInterval(sweepPendingGroupMessages, 5000).unref?.();
+
 add('GET', '/api/groups', (ctx) => {
   const me = ctx.user.id;
   const rows = db
@@ -1291,10 +1364,10 @@ add('GET', '/api/groups', (ctx) => {
               gm.id AS last_id, gm.body AS last_body, gm.created_at AS last_at,
               lu.handle AS last_handle, lu.display_name AS last_display,
               (SELECT COUNT(*) FROM group_messages x
-                WHERE x.group_id = g.id AND x.id > m.last_read_id AND x.sender_id <> ?) AS unread
+                WHERE x.group_id = g.id AND x.id > m.last_read_id AND x.sender_id <> ? AND x.delivered = 1) AS unread
        FROM group_members m
        JOIN groups g ON g.id = m.group_id
-       LEFT JOIN group_messages gm ON gm.id = (SELECT MAX(id) FROM group_messages WHERE group_id = g.id)
+       LEFT JOIN group_messages gm ON gm.id = (SELECT MAX(id) FROM group_messages WHERE group_id = g.id AND delivered = 1)
        LEFT JOIN users lu ON lu.id = gm.sender_id
        WHERE m.user_id = ?
        ORDER BY COALESCE(gm.created_at, g.created_at) DESC`
@@ -1514,9 +1587,18 @@ add('PATCH', '/api/groups/:key', (ctx, p, body) => {
   const hue = body.hue === undefined ? g.hue : Math.abs(Number(body.hue) || 0) % 360;
   const joinPolicy =
     body.joinPolicy === undefined ? g.join_policy : body.joinPolicy === 'open' ? 'open' : 'invite';
+  // 聊天节奏：每条群消息在服务器上随机压 paceMinMs..paceMaxMs 再发出；两个都 0 = 立即
+  const MAX_PACE = 24 * 3600 * 1000;
+  const paceMinMs =
+    body.paceMinMs === undefined ? g.pace_min_ms : Number(body.paceMinMs) >= 0 ? Math.min(MAX_PACE, Math.round(Number(body.paceMinMs) || 0)) : 0;
+  const paceMaxMs =
+    body.paceMaxMs === undefined ? g.pace_max_ms : Number(body.paceMaxMs) >= 0 ? Math.min(MAX_PACE, Math.round(Number(body.paceMaxMs) || 0)) : 0;
+  if (paceMaxMs > 0 && paceMaxMs < paceMinMs) {
+    throw new HttpError(400, 'paceMaxMs 不能小于 paceMinMs', 'bad_pace');
+  }
   db.prepare(
-    'UPDATE groups SET name = ?, description = ?, hue = ?, join_policy = ?, is_public = ? WHERE id = ?'
-  ).run(name, description, hue, joinPolicy, joinPolicy === 'open' ? 1 : 0, g.id);
+    'UPDATE groups SET name = ?, description = ?, hue = ?, join_policy = ?, is_public = ?, pace_min_ms = ?, pace_max_ms = ? WHERE id = ?'
+  ).run(name, description, hue, joinPolicy, joinPolicy === 'open' ? 1 : 0, paceMinMs, paceMaxMs, g.id);
   return { group: groupPayload(db.prepare('SELECT * FROM groups WHERE id = ?').get(g.id)) };
 });
 
@@ -1543,20 +1625,22 @@ add('GET', '/api/groups/:key/messages', (ctx, p) => {
         .prepare(
           `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
            FROM group_messages m JOIN users u ON u.id = m.sender_id
-           WHERE m.group_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?`
+           WHERE m.group_id = ? AND m.id < ? AND (m.delivered = 1 OR m.sender_id = ?)
+           ORDER BY m.id DESC LIMIT ?`
         )
-        .all(g.id, before, limit)
+        .all(g.id, before, me, limit)
     : db
         .prepare(
           `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
            FROM group_messages m JOIN users u ON u.id = m.sender_id
-           WHERE m.group_id = ? ORDER BY m.id DESC LIMIT ?`
+           WHERE m.group_id = ? AND (m.delivered = 1 OR m.sender_id = ?)
+           ORDER BY m.id DESC LIMIT ?`
         )
-        .all(g.id, limit);
+        .all(g.id, me, limit);
 
   db.prepare(
     `UPDATE group_members
-     SET last_read_id = MAX(last_read_id, (SELECT COALESCE(MAX(id), 0) FROM group_messages WHERE group_id = ?))
+     SET last_read_id = MAX(last_read_id, (SELECT COALESCE(MAX(id), 0) FROM group_messages WHERE group_id = ? AND delivered = 1))
      WHERE group_id = ? AND user_id = ?`
   ).run(g.id, g.id, me);
 
@@ -1583,41 +1667,35 @@ add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
   if (!text && !attIds.length) throw new HttpError(400, '消息不能为空', 'empty');
   if (!text && attIds.length) text = db.prepare('SELECT name FROM files WHERE id = ?').get(attIds[0]).name;
   const t = now();
+  const delay = groupPaceMs(g);
+  const deliverAt = delay > 0 ? t + delay : 0;
   const info = db
-    .prepare('INSERT INTO group_messages (group_id, sender_id, body, created_at, attachments) VALUES (?, ?, ?, ?, ?)')
-    .run(g.id, me.id, text, t, JSON.stringify(attIds));
+    .prepare(
+      `INSERT INTO group_messages (group_id, sender_id, body, created_at, attachments, deliver_at, delivered)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`
+    )
+    .run(g.id, me.id, text, t, JSON.stringify(attIds), deliverAt);
+  const messageId = Number(info.lastInsertRowid);
   grantFiles(attIds, groupMemberIds(g.id));
-  const row = db
+  if (delay > 0) {
+    setTimeout(() => {
+      try {
+        deliverGroupMessage(messageId);
+      } catch (err) {
+        console.error('[groups] delayed deliver failed:', err.message || err);
+      }
+    }, delay).unref?.();
+  } else {
+    deliverGroupMessage(messageId);
+  }
+  const saved = db
     .prepare(
       `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
        FROM group_messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
     )
-    .get(Number(info.lastInsertRowid));
-
-  const message = groupMessageRow(row);
-  bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
-  // 有运行时的成员，消息到了就醒（群里的 @ 规则由 binding.triggers 决定）
-  const watchers = db
-    .prepare(
-      `SELECT b.user_id FROM group_members m
-         JOIN agent_bindings b ON b.user_id = m.user_id AND b.enabled = 1
-        WHERE m.group_id = ? AND m.user_id <> ?`
-    )
-    .all(g.id, me.id);
-  for (const w of watchers) {
-    runners.notify({
-      userId: w.user_id,
-      kind: 'group',
-      threadKey: `group:${g.id}`,
-      text,
-      from: publicUser(me),
-      messageId: message.id,
-      groupId: g.id,
-      extra: { group: groupPayload(g), message },
-    });
-  }
+    .get(messageId);
   ctx.status(201);
-  return { message, group: groupPayload(g) };
+  return { message: groupMessageRow(saved), group: groupPayload(g) };
 });
 
 add('POST', '/api/groups/:key/read', (ctx, p) => {
@@ -1625,7 +1703,7 @@ add('POST', '/api/groups/:key/read', (ctx, p) => {
   const me = requireMember(g.id, ctx.user.id);
   db.prepare(
     `UPDATE group_members
-     SET last_read_id = (SELECT COALESCE(MAX(id), 0) FROM group_messages WHERE group_id = ?)
+     SET last_read_id = (SELECT COALESCE(MAX(id), 0) FROM group_messages WHERE group_id = ? AND delivered = 1)
      WHERE group_id = ? AND user_id = ?`
   ).run(g.id, g.id, me.user_id);
   return { ok: true };

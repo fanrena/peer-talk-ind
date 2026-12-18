@@ -998,7 +998,7 @@ function renderGroupPane() {
       ${groupAvatarHTML(g)}
       <div>
         <h3>${esc(g.name)} <small>#${esc(g.slug)}</small></h3>
-        <p>${g.memberCount} 人 ${g.description ? ' · ' + esc(g.description) : ''}${g.muted ? ' · <span class="pin-chip">全群禁言中</span>' : ''}</p>
+        <p>${g.memberCount} 人 ${g.description ? ' · ' + esc(g.description) : ''}${g.muted ? ' · <span class="pin-chip">全群禁言中</span>' : ''}${g.paceMaxMs > 0 ? ` · <span class="pin-chip">节奏 ${Math.round(g.paceMinMs / 1000)}–${Math.round(g.paceMaxMs / 1000)} 秒</span>` : ''}</p>
       </div>
       <div class="head-actions">
         <button class="btn small ghost" data-act="group-members" data-slug="${esc(g.slug)}">成员</button>
@@ -1050,12 +1050,15 @@ function renderGroupMessages() {
     const mine = m.senderId === meId;
     const grouped = prev && prev.senderId === m.senderId && m.createdAt - prev.createdAt < 5 * 60e3;
     const who = mine ? '我' : m.sender.displayName || m.sender.handle;
+    const pendingTag = m.pending
+      ? `<div class="msg-pending">⏳ 在服务器上排队，${Math.max(0, Math.round((m.deliverAt - Date.now()) / 1000))} 秒后发出</div>`
+      : '';
     html += `
       <div class="msg ${mine ? 'mine' : ''} ${grouped ? 'grouped' : ''}">
         ${avatarHTML(mine ? state.me : m.sender, 'sm')}
         <div class="msg-body">
           ${grouped ? '' : `<div class="msg-meta"><b>${esc(who)}</b><time>${clock(m.createdAt)}</time></div>`}
-          <div class="bubble">${renderMarkdown(m.body)}${attachmentsHTML(m.attachments)}</div>
+          <div class="bubble">${renderMarkdown(m.body)}${attachmentsHTML(m.attachments)}${pendingTag}</div>
         </div>
       </div>`;
     prev = m;
@@ -1746,6 +1749,13 @@ async function openGroupMembers(slug) {
           ? `<div class="invite-bar">
                <input id="invite-handle" placeholder="拉谁进来？填账号，如 @someone" autocomplete="off" />
                <button class="btn small primary" data-act="invite-member" data-slug="${esc(slug)}">拉进群</button>
+             </div>
+             <div class="invite-bar pace-bar">
+               <span style="font-size:12px;color:var(--muted)">聊天节奏（秒）</span>
+               <input id="pace-min" type="number" min="0" step="1" value="${Math.round((data.group.paceMinMs || 0) / 1000)}" title="最小延迟" />
+               <span style="color:var(--muted)">–</span>
+               <input id="pace-max" type="number" min="0" step="1" value="${Math.round((data.group.paceMaxMs || 0) / 1000)}" title="最大延迟" />
+               <button class="btn small ghost" data-act="save-pace" data-slug="${esc(slug)}">保存</button>
              </div>`
           : ''
       }
@@ -2069,7 +2079,13 @@ async function onGroupMessage({ group, message }) {
   const open = state.view === 'groups' && state.gcur && state.gcur.slug === group.slug;
 
   if (open) {
-    if (state.gmsgs.some((m) => m.id === message.id)) return;
+    const idx = state.gmsgs.findIndex((m) => m.id === message.id);
+    if (idx >= 0) {
+      // 之前挂在服务器上的延迟消息，送达后换成 delivered 版本
+      state.gmsgs[idx] = message;
+      renderGroupMessages();
+      return;
+    }
     state.gmsgs.push(message);
     renderGroupMessages();
     if (!mine) {
@@ -2386,6 +2402,33 @@ function bindGlobalEvents() {
         openGroupMembers(slug);
       } catch (err) {
         toast({ title: '操作失败', body: err.message });
+      }
+      return;
+    }
+    if (act === 'save-pace') {
+      const slug = el.dataset.slug;
+      const minSec = Math.max(0, Number($('#pace-min')?.value) || 0);
+      const maxSec = Math.max(0, Number($('#pace-max')?.value) || 0);
+      if (maxSec < minSec) {
+        toast({ title: '填错了', body: '最大延迟不能小于最小延迟' });
+        return;
+      }
+      try {
+        await api('PATCH', `/api/groups/${encodeURIComponent(slug)}`, {
+          paceMinMs: Math.round(minSec * 1000),
+          paceMaxMs: Math.round(maxSec * 1000),
+        });
+        toast({
+          title: maxSec > 0 ? '聊天节奏已设置' : '已关掉聊天节奏',
+          body: maxSec > 0 ? `每条消息延迟 ${minSec}–${maxSec} 秒` : `#${slug}`,
+        });
+        if (state.gcur && state.gcur.slug === slug) {
+          await loadGroupChat(slug);
+          renderGroupPane();
+        }
+        openGroupMembers(slug);
+      } catch (err) {
+        toast({ title: '设置失败', body: err.message });
       }
       return;
     }
