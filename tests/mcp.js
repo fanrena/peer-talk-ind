@@ -316,15 +316,54 @@ async function main() {
   const pacedSend = await call('POST', `/api/groups/${gslug}/messages`, { body: '晚点再送' }, tb);
   check('延迟消息先挂在服务器上', pacedSend.ok === true && pacedSend.data.message.pending === true, pacedSend.data && pacedSend.data.message);
 
+  // 同一个发送者在窗口内再发：拼进同一批，共用同一个到点时间
+  await sleep(150);
+  const batchSend = await call('POST', `/api/groups/${gslug}/messages`, { body: '拼在后面' }, tb);
+  check(
+    '同一人窗口内的消息共用同一个 deliverAt',
+    batchSend.ok === true &&
+      batchSend.data.message.pending === true &&
+      batchSend.data.message.deliverAt === pacedSend.data.message.deliverAt,
+    { first: pacedSend.data.message.deliverAt, second: batchSend.data.message.deliverAt }
+  );
+
+  // 另一个人有自己的窗口，不受 B 影响（晚一点发，窗口到点也比 B 晚）
+  await sleep(600);
+  const otherSend = await call('POST', `/api/groups/${gslug}/messages`, { body: '另一个人' }, ta);
+  check(
+    '不同发送者各自一个窗口',
+    otherSend.ok === true &&
+      otherSend.data.message.pending === true &&
+      otherSend.data.message.deliverAt > pacedSend.data.message.deliverAt,
+    { other: otherSend.data.message.deliverAt, first: pacedSend.data.message.deliverAt }
+  );
+
   const earlyView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, ta);
-  check('没到点别人看不到', !earlyView.data.messages.some((m) => m.body === '晚点再送'), earlyView.data.messages.length);
+  check(
+    '没到点别人看不到',
+    !earlyView.data.messages.some((m) => m.body === '晚点再送' || m.body === '拼在后面'),
+    earlyView.data.messages.length
+  );
 
   const ownView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, tb);
-  check('发送者自己看得到（pending）', ownView.data.messages.some((m) => m.body === '晚点再送' && m.pending === true), ownView.data.messages.length);
+  check(
+    '发送者自己看得到（pending）',
+    ownView.data.messages.some((m) => m.body === '晚点再送' && m.pending === true) &&
+      ownView.data.messages.some((m) => m.body === '拼在后面' && m.pending === true)
+  );
 
-  await sleep(1700);
+  await sleep(500);
   const lateView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, ta);
-  check('到点后送达', lateView.data.messages.some((m) => m.body === '晚点再送' && m.pending === false), lateView.data.messages.filter((m) => m.body === '晚点再送'));
+  check(
+    '到点后一批一起送达',
+    lateView.data.messages.some((m) => m.body === '晚点再送' && m.pending === false) &&
+      lateView.data.messages.some((m) => m.body === '拼在后面' && m.pending === false),
+    lateView.data.messages.filter((m) => m.body === '晚点再送' || m.body === '拼在后面')
+  );
+  check('另一个人的消息还在等自己的窗口', lateView.data.messages.some((m) => m.body === '另一个人' && m.pending === true));
+  await sleep(900);
+  const lastView = await call('GET', `/api/groups/${gslug}/messages?limit=30`, undefined, ta);
+  check('另一个人的窗口到点后也送达', lastView.data.messages.some((m) => m.body === '另一个人' && m.pending === false));
 
   await rpc('tools/call', { name: 'peertalk_group_pace', arguments: { group: gslug, paceMinMs: 0, paceMaxMs: 0 } }, ta);
 

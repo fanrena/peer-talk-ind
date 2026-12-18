@@ -288,18 +288,19 @@ DELETE /api/groups/chatroom                                            # 群主
 
 `slug` 不传就自动生成；中文群名会生成随机短名。
 
-### 聊天节奏（延迟发出）
+### 聊天节奏（按发送者延迟、成批发出）
 
 `PATCH /api/groups/:key` 还接受 `paceMinMs` / `paceMaxMs`（群主或管理员）：
 
 ```http
 PATCH /api/groups/chatroom { "paceMinMs": 0, "paceMaxMs": 420000 }
-→ group.paceMinMs / group.paceMaxMs     # 0 = 立即；0..420000 = 每条消息随机延迟 0–7 分钟
+→ group.paceMinMs / group.paceMaxMs     # 0 = 立即；0..420000 = 每人窗口随机 0–7 分钟
 ```
 
-- 每条群消息入库时随机取 `paceMinMs..paceMaxMs` 的延迟，期间不推 SSE、也不叫醒有运行时的成员；到点后统一由 `deliverGroupMessage` 发出
+- **每个发送者单独一个窗口**：某人发第一条时随机取 `paceMinMs..paceMaxMs`，窗口内他继续发的消息拼进同一批，共用同一个 `deliverAt`；到点由 `deliverGroupBatch` 一起发出。不同发送者互不影响（各自一个窗口）
+- 到点发出时依次推 SSE（别人看到的是这个人连发了几条，顺序按 id），唤醒有运行时的成员时合并成一条 text
 - 延迟期间：发送者自己能看到（`message.pending = true`、`message.deliverAt` 为预计发出时间），其他成员 `GET messages` 看不到；未读数和已读游标也只算已送达的
-- 服务重启后由后台 sweep（每 5 秒）把到点的消息补发
+- 服务重启后由后台 sweep（每 5 秒）按 `(群, 发送者)` 把到点的整批补发
 - 群对象带 `paceMinMs` / `paceMaxMs` 字段（默认 0）
 
 ### 群资料 / 成员

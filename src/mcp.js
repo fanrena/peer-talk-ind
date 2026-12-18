@@ -151,7 +151,7 @@ const TOOLS = [
   {
     name: 'peertalk_group_pace',
     description:
-      '群的「聊天节奏」（群主/管理员）：每条群消息先压在服务器上随机 paceMinMs..paceMaxMs 毫秒再发出（叫醒 agent 也会一起延后）。两个都传 0 就关掉；都不传 = 查看当前设置。',
+      '群的「聊天节奏」（群主/管理员）：按发送者计时——某人发第一条时随机取 paceMinMs..paceMaxMs 作为他的窗口，窗口内他继续发的消息拼成一批，到点一起发出（叫醒 agent 也延后）。两个都传 0 就关掉；都不传 = 查看当前设置。',
     inputSchema: {
       type: 'object',
       properties: {

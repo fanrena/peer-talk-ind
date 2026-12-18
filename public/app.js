@@ -2420,7 +2420,7 @@ function bindGlobalEvents() {
         });
         toast({
           title: maxSec > 0 ? '聊天节奏已设置' : '已关掉聊天节奏',
-          body: maxSec > 0 ? `每条消息延迟 ${minSec}–${maxSec} 秒` : `#${slug}`,
+          body: maxSec > 0 ? `每人随机延迟 ${minSec}–${maxSec} 秒，窗口内同一人的消息拼一批发出` : `#${slug}`,
         });
         if (state.gcur && state.gcur.slug === slug) {
           await loadGroupChat(slug);

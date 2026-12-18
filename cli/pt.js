@@ -294,7 +294,7 @@ ${c.bold('群组')}
   pt gnew <群名> [--slug x] [--desc 简介] [--open]
   pt ginv <群> <账号> [<账号> …]    把别人拉进群（群主）
   pt gmute <群> [账号] [--off]     禁言（不给账号=全群禁言；--off 解除）
-  pt gpace <群> <最小秒> <最大秒>   聊天节奏：每条群消息随机延迟这么久再发出（off 关）
+  pt gpace <群> <最小秒> <最大秒>   聊天节奏：按发送者随机延迟，窗口内同一人的消息拼一批发出（off 关）
   pt gjoin <群>                    自己加入（只有公开群能这样进）
   pt gsay <群> <内容>              在群里说话（别名 gs）
   pt gchat <群> [-n 30] [--follow] 看群聊 / 停在里面实时收
@@ -983,7 +983,7 @@ async function cmdGpace(flags, pos) {
   const g = data.group;
   console.log(
     g.paceMaxMs > 0
-      ? `${c.green('✓')} #${g.slug} 聊天节奏：每条消息随机延迟 ${Math.round(g.paceMinMs / 1000)}–${Math.round(g.paceMaxMs / 1000)} 秒`
+      ? `${c.green('✓')} #${g.slug} 聊天节奏：每人随机延迟 ${Math.round(g.paceMinMs / 1000)}–${Math.round(g.paceMaxMs / 1000)} 秒，窗口内同一人的消息拼一批发出`
       : `${c.green('✓')} #${g.slug} 聊天节奏已关`
   );
 }

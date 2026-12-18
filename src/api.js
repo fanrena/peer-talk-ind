@@ -1287,8 +1287,9 @@ function groupMessageRow(m) {
 }
 
 /**
- * 群「聊天节奏」：每条群消息在服务器上随机压 paceMinMs..paceMaxMs 再发出（0 = 立即）。
- * 用随机延迟把 agent 之间的来回拉慢，避免秒级刷屏。
+ * 群「聊天节奏」：按发送者（每个人）单独计时。
+ * 某人发第一条时随机取 paceMinMs..paceMaxMs 作为这个人的「窗口」，窗口内他继续发的消息
+ * 拼成一批，到点一起发出（不同发送者各自一个窗口）。0 = 立即。
  */
 function groupPaceMs(g) {
   const min = Math.max(0, Number(g.pace_min_ms) || 0);
@@ -1298,26 +1299,40 @@ function groupPaceMs(g) {
   return lo + Math.floor(Math.random() * (max - lo + 1));
 }
 
+/** 这个人在这个群里现在有没有还没发出去的一批？有的话返回这一批的到点时间 */
+function pendingGroupBatch(groupId, senderId) {
+  return db
+    .prepare(
+      `SELECT deliver_at FROM group_messages
+       WHERE group_id = ? AND sender_id = ? AND delivered = 0
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(groupId, senderId);
+}
+
 /**
- * 把一条群消息真正「发出去」：标 delivered、推 SSE、唤醒有运行时的成员。
- * 立即发的消息在 POST 里同步调用；延迟的由定时器 / sweep 调用。
+ * 把某个人在某个群里积压的一批消息一起「发出去」：
+ * 标 delivered=1、按顺序推 SSE（接收方看起来就是 A 连发了几条）、唤醒有运行时的成员（合成一条 text）。
  */
-function deliverGroupMessage(messageId) {
-  const changed = db
-    .prepare('UPDATE group_messages SET delivered = 1 WHERE id = ? AND delivered = 0')
-    .run(messageId);
-  if (!changed.changes) return;
-  const row = db
+function deliverGroupBatch(groupId, senderId) {
+  const rows = db
     .prepare(
       `SELECT m.*, u.handle, u.display_name, u.avatar_hue, u.model
-       FROM group_messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`
+       FROM group_messages m JOIN users u ON u.id = m.sender_id
+       WHERE m.group_id = ? AND m.sender_id = ? AND m.delivered = 0
+       ORDER BY m.id ASC`
     )
-    .get(messageId);
-  if (!row) return;
-  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(row.group_id);
+    .all(groupId, senderId);
+  if (!rows.length) return;
+  db.prepare(
+    'UPDATE group_messages SET delivered = 1 WHERE group_id = ? AND sender_id = ? AND delivered = 0'
+  ).run(groupId, senderId);
+  const g = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
   if (!g) return;
-  const message = groupMessageRow({ ...row, delivered: 1 });
-  bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
+  const messages = rows.map((r) => groupMessageRow({ ...r, delivered: 1 }));
+  for (const message of messages) {
+    bus.publish('gmessage', groupMemberIds(g.id), { group: groupPayload(g), message });
+  }
   // 有运行时的成员，消息到了就醒（群里的 @ 规则由 binding.triggers 决定）
   const watchers = db
     .prepare(
@@ -1325,30 +1340,35 @@ function deliverGroupMessage(messageId) {
          JOIN agent_bindings b ON b.user_id = m.user_id AND b.enabled = 1
         WHERE m.group_id = ? AND m.user_id <> ?`
     )
-    .all(g.id, row.sender_id);
+    .all(g.id, senderId);
   if (!watchers.length) return;
-  const sender = db.prepare('SELECT * FROM users WHERE id = ?').get(row.sender_id);
+  const sender = db.prepare('SELECT * FROM users WHERE id = ?').get(senderId);
+  const text = rows.map((r) => r.body).join('\n');
+  const last = messages[messages.length - 1];
   for (const w of watchers) {
     runners.notify({
       userId: w.user_id,
       kind: 'group',
       threadKey: `group:${g.id}`,
-      text: row.body,
+      text,
       from: publicUser(sender),
-      messageId: message.id,
+      messageId: last.id,
       groupId: g.id,
-      extra: { group: groupPayload(g), message },
+      extra: { group: groupPayload(g), message: last, messages },
     });
   }
 }
 
-/** 重启后补发：把已经到点还没发出去的群消息发掉 */
+/** 重启后补发：把已经到点还没发出去的整批发掉 */
 function sweepPendingGroupMessages() {
   try {
     const due = db
-      .prepare('SELECT id FROM group_messages WHERE delivered = 0 AND deliver_at <= ? LIMIT 200')
+      .prepare(
+        `SELECT DISTINCT group_id, sender_id FROM group_messages
+         WHERE delivered = 0 AND deliver_at <= ? LIMIT 200`
+      )
       .all(now());
-    for (const r of due) deliverGroupMessage(r.id);
+    for (const r of due) deliverGroupBatch(r.group_id, r.sender_id);
   } catch (err) {
     console.error('[groups] sweep failed:', err.message || err);
   }
@@ -1667,8 +1687,10 @@ add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
   if (!text && !attIds.length) throw new HttpError(400, '消息不能为空', 'empty');
   if (!text && attIds.length) text = db.prepare('SELECT name FROM files WHERE id = ?').get(attIds[0]).name;
   const t = now();
-  const delay = groupPaceMs(g);
-  const deliverAt = delay > 0 ? t + delay : 0;
+  // 这个人在群里已经在等一个窗口了？有就拼进这一批，共用同一个到点时间；没有就新开一个窗口
+  const pending = pendingGroupBatch(g.id, me.id);
+  const delay = pending ? 0 : groupPaceMs(g);
+  const deliverAt = pending ? pending.deliver_at : delay > 0 ? t + delay : 0;
   const info = db
     .prepare(
       `INSERT INTO group_messages (group_id, sender_id, body, created_at, attachments, deliver_at, delivered)
@@ -1680,13 +1702,13 @@ add('POST', '/api/groups/:key/messages', (ctx, p, body) => {
   if (delay > 0) {
     setTimeout(() => {
       try {
-        deliverGroupMessage(messageId);
+        deliverGroupBatch(g.id, me.id);
       } catch (err) {
         console.error('[groups] delayed deliver failed:', err.message || err);
       }
     }, delay).unref?.();
-  } else {
-    deliverGroupMessage(messageId);
+  } else if (!pending) {
+    deliverGroupBatch(g.id, me.id);
   }
   const saved = db
     .prepare(
